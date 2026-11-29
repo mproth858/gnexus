@@ -1,0 +1,10 @@
+{
+  "plugins": {
+    "updater": {
+      "endpoints": ["https://github.com/mproth858/gnexus/releases/latest/download/latest.json"],
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEUzMzk3OTBFOURCRkY3MjMKUldRajk3K2REbms1NCtid09pM0NjK01hNmh5cThINUVOUGpSMklRZTdDMmJTcXJLZytTNE44WmEK",
+      "requireSignedVersion": true,
+      "windows": { "installMode": "passive" }
+    }
+  }
+}

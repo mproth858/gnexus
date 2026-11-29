@@ -1246,6 +1246,22 @@ and minimum-width layout. `yeti_gx_probe` provides a read-only hardware inventor
 including raw per-zone/effect replies, documented in [YETI_GX.md](YETI_GX.md).
 
 
+## Windows release updates
+
+The main Windows window checks the latest GitHub Release on opening and every
+six hours while visible. Settings → About also offers a manual check. The
+overlay skips this work. A newer version enables an explicit install button.
+`updates.rs` rechecks the chosen version and limits downloads to the matching
+Windows x64 asset in `mproth858/gnexus`. Tauri verifies the installer and the
+version bound into its signature using the public key in `tauri.windows.conf.json`.
+The private release key is held outside the checkout.
+
+Downloads keep device workers active. After validation the Windows pre-exit
+hook calls the same runtime stop routine as tray Quit. NSIS upgrades the current
+user's installation and relaunches the app. If Windows rejects the installer
+after device shutdown, the app reports the failure and restarts to reconnect.
+Release commands and the read-only acceptance test are in [WINDOWS_PACKAGE.md](WINDOWS_PACKAGE.md).
+
 ## SignalRGB canvas source and idle selection (Windows preview)
 
 `g13-daemon::lighting` owns a shared color-source hub and a joined runtime thread.

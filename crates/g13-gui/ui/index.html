@@ -37,6 +37,7 @@
     <label for="app-switch">App profile</label>
     <select id="app-switch" disabled><option>Loading profiles…</option></select>
     <button class="ghost small" id="app-manage">Manage profiles</button>
+    <button class="ghost small hidden" id="update-available" type="button">Update available</button>
     <div class="quick-light">
       <span id="light-source-label">Lighting</span>
       <div class="source-switch" id="quick-light-modes" role="group" aria-labelledby="light-source-label">
@@ -678,6 +679,13 @@
     </div>
     <div class="set-pane hidden about" data-pane="about">
       <div class="about-head"><span class="about-name">G NEXUS</span><span class="muted" id="about-version">—</span></div>
+      <div class="win-only">
+        <div class="set-dir">
+          <button class="ghost small" id="update-check" type="button">Check for updates</button>
+          <button class="ghost small hidden" id="update-install" type="button">Install and restart</button>
+        </div>
+        <p class="muted small-print" id="update-status" role="status"></p>
+      </div>
       <p>G Nexus remplace Logitech Gaming Software et G HUB pour le clavier G13, la souris G502 X PLUS et le casque PRO X Wireless : touches et macros, profils par jeu, éclairage, écran LCD du G13 et égaliseur du casque, sous Windows et Linux.</p>
       <p class="muted small-print">Logiciel libre et gratuit. Si G Nexus vous est utile, vous pouvez soutenir son développement par un don.</p>
       <div class="set-dir">
@@ -813,5 +821,6 @@
   <script src="app.js"></script>
   <script src="game-commands.js"></script>
   <script src="lighting.js"></script>
+  <script src="updates.js"></script>
 </body>
 </html>

@@ -73,6 +73,13 @@ Installers are attached to each [release](../../releases): Windows installer, Li
 
 ### Windows
 
+The Windows development branch for this fork is `codex/g915-support`. To work on
+the current source on another computer, clone it with
+`git clone --branch codex/g915-support https://github.com/mproth858/gnexus.git`.
+Version 1.5.0 adds signed Windows updates under **Settings → About**. For an
+older installation, quit G Nexus from the tray and run the new Windows setup
+once. [Windows packaging and release instructions](docs/WINDOWS_PACKAGE.md)
+
 1. Run the installer (`G Nexus_x.y.z_x64-setup.exe`). WebView2 is required (included in Windows 11).
 2. Close Logitech Gaming Software: it captures the G13's keys. Keep G HUB closed while G Nexus drives the mouse or the headset.
 3. Optional: the [ViGEmBus](https://github.com/nefarius/ViGEmBus) driver for the stick's gamepad mode.

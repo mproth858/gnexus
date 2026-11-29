@@ -2,10 +2,12 @@ param(
     [string]$TargetDir = (Join-Path $env:LOCALAPPDATA 'GnexusNagaBuild'),
     [string]$OutputDir,
     [string]$ToolchainBin,
-    [switch]$IncludeSettings
+    [switch]$IncludeSettings,
+    [switch]$SignUpdate
 )
 $ErrorActionPreference = 'Stop'
 $taskRoot = Split-Path $PSScriptRoot -Parent
+if ($SignUpdate -and $IncludeSettings) { throw 'Build public updates without personal settings.' }
 if (!$OutputDir) { $OutputDir = Join-Path $taskRoot 'dist\windows' }
 $TargetDir = [IO.Path]::GetFullPath($TargetDir)
 $OutputDir = [IO.Path]::GetFullPath($OutputDir)
@@ -32,19 +34,33 @@ $taskResourceConfig = Join-Path $taskCliRoot 'streamdeck-resources.json'
 [IO.File]::WriteAllText($taskResourceConfig, ($taskResources | ConvertTo-Json -Depth 5), [Text.UTF8Encoding]::new($false))
 $taskConfig = Get-Content -LiteralPath (Join-Path $taskRoot 'crates\g13-gui\tauri.conf.json') -Raw | ConvertFrom-Json
 $taskVersion = $taskConfig.version
+if ($SignUpdate) {
+    $taskKeyArgs = @()
+    if (!$env:TAURI_SIGNING_PRIVATE_KEY) {
+        $taskKey = if ($env:TAURI_SIGNING_PRIVATE_KEY_PATH) { $env:TAURI_SIGNING_PRIVATE_KEY_PATH } else { Join-Path $env:USERPROFILE '.tauri\gnexus-release\windows-updater.key' }
+        if (!(Test-Path -LiteralPath $taskKey -PathType Leaf)) { throw 'Supply the existing G Nexus updater signing key to sign a public release.' }
+        $taskKeyArgs = @('--private-key-path', $taskKey)
+    }
+}
 $taskRelease = Join-Path $TargetDir 'release'
 New-Item -ItemType Directory -Path $taskRelease -Force | Out-Null
 # GNU builds need this DLL beside the binary before the NSIS bundler runs.
 $taskLock = Get-Content -LiteralPath (Join-Path $taskRoot 'Cargo.lock') -Raw
 $taskLoaderVersion = [regex]::Match($taskLock, 'name = "webview2-com-sys"\r?\nversion = "([^"]+)"').Groups[1].Value
 $taskCargoCache = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
-$taskLoader = Get-ChildItem -Path (Join-Path $taskCargoCache "registry\src\*\webview2-com-sys-$taskLoaderVersion\x64\WebView2Loader.dll") | Select-Object -First 1
+$taskLoaderPattern = Join-Path $taskCargoCache "registry\src\*\webview2-com-sys-$taskLoaderVersion\x64\WebView2Loader.dll"
+$taskLoader = Get-ChildItem -Path $taskLoaderPattern -ErrorAction SilentlyContinue | Select-Object -First 1
+if (!$taskLoader) {
+    & cargo fetch --locked --manifest-path (Join-Path $taskRoot 'Cargo.toml')
+    if ($LASTEXITCODE) { throw 'Could not fetch the locked dependencies for this build' }
+    $taskLoader = Get-ChildItem -Path $taskLoaderPattern -ErrorAction SilentlyContinue | Select-Object -First 1
+}
 if (!$taskLoader) { throw 'WebView2Loader.dll is missing from the Cargo dependency cache' }
 Copy-Item -LiteralPath $taskLoader.FullName -Destination (Join-Path $taskRelease 'WebView2Loader.dll') -Force
 $taskBuildStart = [DateTime]::UtcNow
 Push-Location (Join-Path $taskRoot 'crates\g13-gui')
 try {
-    & node $taskCli build --bundles nsis --config $taskResourceConfig
+    & node $taskCli build --bundles nsis --config $taskResourceConfig -- --locked
     if ($LASTEXITCODE -ne 0) { throw 'Windows installer build failed' }
 } finally { Pop-Location }
 $taskInstaller = Get-ChildItem -LiteralPath (Join-Path $taskRelease 'bundle\nsis') -File -Filter '*setup.exe' |
@@ -54,6 +70,20 @@ New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null
 $taskInstallerName = "G-Nexus-$taskVersion-windows-x64-setup.exe"
 $taskInstallerCopy = Join-Path $OutputDir $taskInstallerName
 Copy-Item -LiteralPath $taskInstaller.FullName -Destination $taskInstallerCopy -Force
+if ($SignUpdate) {
+    & node $taskCli signer sign @taskKeyArgs --app-version $taskVersion $taskInstallerCopy
+    if ($LASTEXITCODE -ne 0) { throw 'Could not sign the Windows update.' }
+    $taskSignature = [IO.File]::ReadAllText("$taskInstallerCopy.sig").Trim()
+    $taskFeed = [ordered]@{
+        version = $taskVersion
+        pub_date = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
+        platforms = @{ 'windows-x86_64' = @{
+            url = "https://github.com/mproth858/gnexus/releases/download/v$taskVersion/$taskInstallerName"
+            signature = $taskSignature
+        } }
+    }
+    [IO.File]::WriteAllText((Join-Path $OutputDir 'latest.json'), ($taskFeed | ConvertTo-Json -Depth 5), [Text.UTF8Encoding]::new($false))
+}
 Copy-Item -LiteralPath $taskDeckFile -Destination (Join-Path $OutputDir $taskDeckName) -Force
 $taskStage = Join-Path $taskRoot ('target\windows-packaging\transfer-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
 New-Item -ItemType Directory -Path $taskStage -Force | Out-Null

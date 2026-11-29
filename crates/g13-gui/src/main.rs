@@ -19,6 +19,8 @@ mod i18n;
 mod library;
 mod profiles_io;
 mod settings;
+#[cfg(windows)]
+mod updates;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -1264,7 +1266,7 @@ fn app_version(app: AppHandle) -> String {
 
 /// The author's pages (About section). Fixed here: the page only names one of them.
 const LINKS: &[(&str, &str)] = &[
-    ("github", "https://github.com/NexusVibe-Octet/gnexus"),
+    ("github", "https://github.com/mproth858/gnexus"),
     ("kofi", "https://ko-fi.com/W4F728ZFSH"),
     ("jaspmakes", "https://www.youtube.com/watch?v=315USgAl2Ks"),
 ];
@@ -1573,13 +1575,16 @@ fn main() {
         overlay_pending: Mutex::new(None),
     };
 
-    let app = tauri::Builder::default()
+    let builder = tauri::Builder::default()
         // Must be first: a second launch just brings this window forward
         // (two instances would fight over the G13).
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main(app)))
         .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, Some(vec!["--autostart"])))
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_dialog::init());
+    #[cfg(windows)]
+    let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+    let app = builder
         .manage(state)
         .invoke_handler(tauri::generate_handler![
             list_game_catalog, game_catalog_entry, create_game_profile,
@@ -1595,6 +1600,10 @@ fn main() {
             set_settings,
             open_profiles_dir,
             app_version,
+            #[cfg(windows)]
+            updates::check_update,
+            #[cfg(windows)]
+            updates::install_update,
             open_link,
             key_names,
             set_preview,
@@ -1746,11 +1755,15 @@ fn main() {
         }
         if let RunEvent::Exit = event {
             // Release every held key and stop the HID thread before leaving.
-            if let Some(mut rt) = app.state::<AppState>().runtime.lock().unwrap().take() {
-                rt.stop();
-            }
+            stop_runtime(app);
         }
     });
+}
+
+fn stop_runtime(app: &AppHandle) {
+    if let Some(mut runtime) = app.state::<AppState>().runtime.lock().unwrap().take() {
+        runtime.stop();
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]

@@ -7,3 +7,6 @@
 # personal files: never published
 wardogs.xml
 *.g13backup
+windows-updater.key
+*.key
+.env

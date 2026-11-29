@@ -1,5 +1,20 @@
 # Windows installer and settings transfer
 
+## Continue development on another Windows PC
+
+```powershell
+git clone --branch codex/g915-support https://github.com/mproth858/gnexus.git
+cd gnexus
+```
+
+Install Git, Node.js 24 and the Rust Windows x64 toolchain. For the GNU build,
+install MinGW-w64 (GCC, linker and windres) and set
+`$env:RUSTUP_TOOLCHAIN = 'stable-x86_64-pc-windows-gnu'`.
+The command below accepts the path to that toolchain's `bin` directory.
+The checkout includes the device code, app, plug-ins, build scripts, tests and
+dependency lockfiles. HAL profiles can be transferred separately through
+**Settings → General → Configuration → Export**.
+
 Run `tools/package-windows.ps1` from PowerShell on a Windows development machine
 with Rust, a working Windows linker, Node.js 24 and npm installed. The script uses
 the local Tauri CLI under ignored `target/windows-packaging`, builds the GUI in
@@ -28,6 +43,42 @@ preference and the `backup::EXTRA_FILES` whitelist, including Naga profiles and
 the imported game-action library. Hardware recovery journals are excluded.
 The generic installer does not contain this personal configuration. Both
 `dist` and the staging files under `target` are ignored by Git.
+
+## Publish a signed Windows update
+
+1. Keep the GUI package version in `Cargo.toml`, `Cargo.lock` and
+   `crates/g13-gui/tauri.conf.json` in sync. Commit and push the release source.
+2. Run `.\tools\package-windows.ps1 -SignUpdate` (add `-ToolchainBin` when
+   needed). HAL's key is at `%USERPROFILE%\.tauri\gnexus-release\windows-updater.key`.
+   Another release machine can set `TAURI_SIGNING_PRIVATE_KEY_PATH` to a
+   securely transferred copy of the same key and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`
+   if applicable. Ordinary builds need only the checked-in public key.
+   Keep a protected backup of the private key outside Git. Existing
+   installations trust its matching public key.
+3. In GitHub Releases, create a draft with tag `v<version>` pointing to that
+   exact commit. Attach `G-Nexus-<version>-windows-x64-setup.exe` and
+   `latest.json` from the same signed build. The feed includes the signature.
+   The standalone signature and public transfer ZIP can also be attached.
+   Publish the complete draft as the latest release. Releases marked latest
+   must carry a Windows feed; mark releases for other platforms as non-latest
+   if they have no Windows update.
+4. To verify the published feed from the matching source checkout:
+
+   ```powershell
+   $env:GNEXUS_UPDATE_INSTALLER = (Resolve-Path 'dist/windows/G-Nexus-1.5.0-windows-x64-setup.exe').Path
+   cargo test --locked -p g13-gui --test windows_update -- --ignored
+   ```
+
+   Substitute the release's actual version. The test downloads through Tauri,
+   verifies the exact local installer bytes and signed version, and checks that
+   a client at the same version stays current. It never launches an installer.
+
+For the initial upgrade from 1.4.0 or earlier, use the Windows installer once.
+From 1.5.0 onward, the Windows app checks GitHub when the main window opens
+and every six hours while visible. **Settings → About → Check for updates**
+checks on demand. **Install and restart** downloads the selected release and
+closes G Nexus after signature verification. The updater signature is separate
+from Windows Authenticode publisher signing.
 
 On the target PC, extract the ZIP and run Setup. To restore the optional backup,
 open **Settings > General > Configuration > IMPORT**, then quit through the
