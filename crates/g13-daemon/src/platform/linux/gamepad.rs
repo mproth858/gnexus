@@ -15,7 +15,10 @@
 use std::sync::Mutex;
 
 use evdev::uinput::VirtualDevice;
-use evdev::{AbsInfo, AbsoluteAxisCode, AttributeSet, BusType, EventType, InputEvent, InputId, KeyCode, UinputAbsSetup};
+use evdev::{
+    AbsInfo, AbsoluteAxisCode, AttributeSet, BusType, EventType, InputEvent, InputId, KeyCode,
+    UinputAbsSetup,
+};
 
 use crate::platform::{GamepadState, PlatformError, PlatformResult};
 
@@ -46,11 +49,15 @@ fn os(e: std::io::Error) -> PlatformError {
 
 /// Can a virtual controller be created? (`/dev/uinput` writable)
 pub fn available() -> PlatformResult {
-    std::fs::OpenOptions::new().write(true).open("/dev/uinput").map(drop).map_err(|e| {
-        PlatformError::Os(format!(
-            "/dev/uinput : {e} (installez deploy/linux/70-gnexus-uaccess.rules et uinput.conf)"
-        ))
-    })
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/uinput")
+        .map(drop)
+        .map_err(|e| {
+            PlatformError::Os(format!(
+                "/dev/uinput : {e} (installez deploy/linux/70-gnexus-uaccess.rules et uinput.conf)"
+            ))
+        })
 }
 
 fn build() -> std::io::Result<VirtualDevice> {
@@ -98,11 +105,21 @@ fn events(st: &GamepadState) -> Vec<InputEvent> {
         abs(AbsoluteAxisCode::ABS_RY, i32::from(!st.right_y)),
         abs(AbsoluteAxisCode::ABS_Z, i32::from(st.left_trigger)),
         abs(AbsoluteAxisCode::ABS_RZ, i32::from(st.right_trigger)),
-        abs(AbsoluteAxisCode::ABS_HAT0X, hat(st.buttons, DPAD_LEFT, DPAD_RIGHT)),
-        abs(AbsoluteAxisCode::ABS_HAT0Y, hat(st.buttons, DPAD_UP, DPAD_DOWN)),
+        abs(
+            AbsoluteAxisCode::ABS_HAT0X,
+            hat(st.buttons, DPAD_LEFT, DPAD_RIGHT),
+        ),
+        abs(
+            AbsoluteAxisCode::ABS_HAT0Y,
+            hat(st.buttons, DPAD_UP, DPAD_DOWN),
+        ),
     ];
     for (bit, key) in BUTTONS {
-        ev.push(InputEvent::new(EventType::KEY.0, key.0, i32::from(st.buttons & bit != 0)));
+        ev.push(InputEvent::new(
+            EventType::KEY.0,
+            key.0,
+            i32::from(st.buttons & bit != 0),
+        ));
     }
     ev
 }
@@ -142,7 +159,10 @@ mod tests {
     use super::*;
 
     fn value(ev: &[InputEvent], ty: EventType, code: u16) -> i32 {
-        ev.iter().find(|e| e.event_type() == ty && e.code() == code).unwrap().value()
+        ev.iter()
+            .find(|e| e.event_type() == ty && e.code() == code)
+            .unwrap()
+            .value()
     }
 
     #[test]

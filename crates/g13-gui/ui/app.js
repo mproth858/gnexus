@@ -19,6 +19,7 @@ const S = {
   bank: "M1",
   activeId: "",
   connected: false,
+  devicesReady: false,
   offlineEdit: false,
   status: {},
   selected: null,
@@ -65,13 +66,22 @@ function bankActions(bank = S.bank) {
 
 // ---- saving -----------------------------------------------------------------------
 
-let saveTimer;
+const saveTimers = new Map();
+const pendingAssignments = new Map();
 /** Colour dialog while open: { target, h, s, v } (see openColor). */
 let CP = null;
-function save(msg) {
-  clearTimeout(saveTimer);
-  saveTimer = setTimeout(async () => {
-    const dto = structuredClone(S.dto);
+function save(msg, assignedKey) {
+  const id = S.editId;
+  if (assignedKey) {
+    if (!pendingAssignments.has(id)) pendingAssignments.set(id, new Set());
+    pendingAssignments.get(id).add(assignedKey);
+  }
+  const dto = structuredClone(S.dto);
+  clearTimeout(saveTimers.get(id));
+  saveTimers.set(id, setTimeout(async () => {
+    saveTimers.delete(id);
+    const assignedKeys = [...(pendingAssignments.get(id) || [])];
+    pendingAssignments.delete(id);
     // half-typed rules are kept in the UI but not written
     dto.rules = (dto.rules || []).filter((r) => (r.exe && r.exe.trim()) || (r.title && r.title.trim()))
       .map((r) => {
@@ -81,13 +91,16 @@ function save(msg) {
         return o;
       });
     try {
-      await invoke("save_profile", { id: S.editId, profile: dto });
-      if (msg) toast(msg);
+      const clearedOverlay = await invoke("save_profile", { id, profile: dto, assignedKeys });
+      if (clearedOverlay) {
+        $("#set-overlay").value = "";
+        toast(`${msg || "Assignment saved"} · Overlay shortcut cleared (${clearedOverlay})`);
+      } else if (msg) toast(msg);
       refreshProfiles();
     } catch (e) {
       toast(t("Non enregistré : {e}", { e }), true);
     }
-  }, 220);
+  }, 220));
 }
 
 // ---- profiles ---------------------------------------------------------------------
@@ -150,6 +163,22 @@ function renderProfileMenu() {
 
 /** Overlay head for the device shown: the G13's (renderOverlayBar) or the mouse's. */
 function renderOverlayHead() {
+  if(document.body.classList.contains("no-devices")){
+    $("#ov-name").textContent="No devices connected";
+    $("#ov-game-text").textContent="";$("#ov-assign").classList.add("hidden");return;
+  }
+  if (document.body.classList.contains("pedal-mode")) {
+    $("#ov-name").textContent = "FS22 foot switch";
+    $("#ov-game-text").textContent = FootSwitch.status?.onboard || "";
+    $("#ov-assign").classList.add("hidden");
+    return;
+  }
+  if (document.body.classList.contains("razer-mode")) {
+    $("#ov-name").textContent = "Naga V2 Pro";
+    $("#ov-game-text").textContent = Razer.status?.connected ? Razer.status.active_profile || "Connected" : "Not connected";
+    $("#ov-assign").classList.add("hidden");
+    return;
+  }
   if (document.body.classList.contains("microphone-mode")) {
     $("#ov-name").textContent = "Yeti GX";
     $("#ov-game-text").textContent = Microphone.status?.connected ? "USB connected" : "Not connected";
@@ -190,7 +219,8 @@ function renderOverlayHead() {
 
 /** Overlay: profile shortcuts (top right) and the game line. */
 function renderOverlayBar(cur) {
-  if (document.body.classList.contains("mouse-mode") || document.body.classList.contains("headset-mode") || document.body.classList.contains("keyboard-mode") || document.body.classList.contains("microphone-mode")) return renderOverlayHead();
+  if(document.body.classList.contains("no-devices"))return renderOverlayHead();
+  if (document.body.classList.contains("mouse-mode") || document.body.classList.contains("headset-mode") || document.body.classList.contains("keyboard-mode") || document.body.classList.contains("microphone-mode") || document.body.classList.contains("razer-mode") || document.body.classList.contains("pedal-mode")) return renderOverlayHead();
   $("#ov-profiles").innerHTML = S.profiles.map((p, i) =>
     `<button class="bank prof ${p.id === S.editId ? "on" : ""}" data-id="${esc(p.id)}" title="${esc(`${i + 1}. ${p.name}`)}">
       ${i + 1}${p.id === S.activeId ? '<i class="act"></i>' : ""}</button>`).join("");
@@ -350,6 +380,7 @@ function renderStatus() {
   chip.title = st.error || "";
   const act = S.profiles.find((p) => p.id === S.activeId);
   $("#active-profile").textContent = act ? act.name : S.activeId || "—";
+  refreshDeviceVisibility();
 }
 
 function renderOffline() {
@@ -373,6 +404,7 @@ function closeSheets(clearSel = true) {
   // a sheet closed while recording: the capture is dropped
   G13Macros.abort();
   Mouse.macroEd?.abort();
+  Razer.macroEd?.abort();
   if (clearSel) {
     S.selected = null;
     Device.setSelected(null);
@@ -396,7 +428,7 @@ function openPicker(id) {
       if (action == null) delete b[id];
       else b[id] = action;
       render();
-      save(`${id} → ${action == null ? t("aucune action") : actionLabel(action)}`);
+      save(`${id} → ${action == null ? t("aucune action") : actionLabel(action)}`, action == null ? null : id);
     },
   });
   Device.setSelected(id);
@@ -410,7 +442,7 @@ function moveKey(from, to) {
   b[to] = b[from];
   delete b[from];
   render();
-  save(t("{from} déplacé sur {to}", { from, to }));
+  save(t("{from} déplacé sur {to}", { from, to }), to);
 }
 
 /**
@@ -423,6 +455,8 @@ function openPickerFor(target) {
   S.mods.clear();
   // a mouse has macros only in real time (target.macros)
   const hidden = target.regular ? ["pad"] : target.mouse ? (target.macros ? ["pad"] : ["pad", "macros"]) : [];
+  if (target.device === "pedal") hidden.push("pad","macros","media");
+  if (!["g915","naga","pedal"].includes(target.device)) hidden.push("shortcuts");
   $$("#picker-tabs button").forEach((b) => b.classList.toggle("hidden", hidden.includes(b.dataset.tab)));
   if (hidden.includes(S.pickerTab)) S.pickerTab = "keyboard";
   $("#picker-key").textContent = target.label;
@@ -441,6 +475,7 @@ function openPickerFor(target) {
 }
 
 function renderPicker() {
+  $("#picker").classList.toggle("game-command-picker", S.pickerTab === "games");
   const dance = S.pick?.dance;
   const whole = S.pick?.get();
   // with the modes panel, the highlighted action is the selected mode's
@@ -459,6 +494,7 @@ function renderPicker() {
   $("#mods").classList.toggle("hidden", !["keyboard", "basic"].includes(S.pickerTab));
   $$("#mods button").forEach((b) => b.classList.toggle("on", S.mods.has(b.dataset.mod)));
   const body = $("#picker-body");
+  body.classList.toggle("game-browser-host", S.pickerTab === "games");
   const isCur = (a) => (sameAction(cur, a) ? " cur" : "");
 
   if (S.pickerTab === "keyboard") {
@@ -466,6 +502,15 @@ function renderPicker() {
       const w = u * 50 + (u - 1) * 7;
       return `<button class="kb-key${isCur(code)}" data-code="${code}" style="width:${w}px" title="${code}">${esc(main)}${sub ? `<sup>${esc(sub)}</sup>` : ""}</button>`;
     }).join("")}</div>`).join("");
+  } else if (S.pickerTab === "shortcuts") {
+    body.innerHTML = Object.entries(SHORTCUT_GROUPS).map(([group, presets]) =>
+      `<div class="group-cap">${esc(group)}</div><div class="tiles">${presets.map((preset,i)=>{
+        const action=shortcutAction(preset);
+        return `<button class="tile wide shortcut-tile${isCur(action)}" data-shortcut="${i}" data-group="${esc(group)}">
+          <span>${esc(action.command)}</span><small>${esc(actionLabel(action.keys))}</small></button>`;
+      }).join("")}</div>`).join("");
+  } else if (S.pickerTab === "games") {
+    GameCommands.mount(body, false);
   } else if (S.pickerTab === "basic") {
     body.innerHTML = BASIC_GROUPS.map(([cap, codes]) => `<div class="group-cap">${t(cap)}</div><div class="tiles">${codes
       .map((c) => `<button class="tile${isCur(c)}" data-code="${c}" title="${c}">${esc(KEY_LABELS[c] || c)}</button>`).join("")}</div>`).join("");
@@ -479,7 +524,7 @@ function renderPicker() {
       ${MOUSE_SPECIAL_GROUPS.map(([cap, list]) => `<div class="group-cap">${t(cap)}</div><div class="tiles">${list.map(([id, , title]) =>
         `<button class="tile${isCur({ special: id })}" data-special="${id}" title="${esc(t(title))}">${esc(actionLabel({ special: id }))}</button>`).join("")}</div>`).join("")}`;
   } else if (S.pickerTab === "mouse") {
-    body.innerHTML = `<div class="tiles">${MOUSE.map(([a, label, title], i) =>
+    body.innerHTML = `<div class="tiles">${MOUSE.map(([a, label, title], i) => S.pick?.device === "pedal" && (a.horizontal || ["Back","Forward"].includes(a.mouse)) ? "" :
       `<button class="tile${isCur(a)}" data-mouse="${i}" title="${t(title)}">${esc(actionLabel(a))}</button>`).join("")}</div>`;
   } else if (S.pickerTab === "pad") {
     const tip = (id, title) => (/^Bouton [ABXY]$/.test(title) ? t("Bouton {b}", { b: id }) : t(title));
@@ -536,7 +581,9 @@ $("#dance-grid").addEventListener("click", (e) => {
 $("#picker-body").addEventListener("click", (e) => {
   const t = e.target.closest("button");
   if (!t) return;
-  if (t.dataset.code) {
+  if (t.hasAttribute("data-shortcut")) {
+    assign(shortcutAction(SHORTCUT_GROUPS[t.dataset.group][Number(t.dataset.shortcut)]));
+  } else if (t.dataset.code) {
     const keys = [...S.mods].filter((m) => m !== t.dataset.code);
     assign([...keys, t.dataset.code].join("+"));
   } else if (t.dataset.mouse) {
@@ -1025,7 +1072,56 @@ $("#bank-list").addEventListener("click", (e) => {
 // Live preview on the G13 while choosing; Annuler (or closing) restores the previous colour.
 
 const COLOR_PRESETS = [["Rouge", "#FF0000"], ["Orange", "#FF6A00"], ["Jaune", "#FFD200"],
-  ["Vert", "#00FF3C"], ["Turquoise", "#19E3CF"], ["Bleu", "#0050FF"]];
+  ["Lime", "#AAFF00"], ["Vert", "#00FF3C"], ["Turquoise", "#19E3CF"],
+  ["Cyan", "#00D9FF"], ["Bleu", "#0050FF"], ["Purple", "#8B3DFF"],
+  ["Pink", "#FF4DA6"], ["White", "#FFFFFF"], ["Black / off", "#000000"]];
+
+let customColors = [];
+function renderCustomColors() {
+  $("#cp-custom").innerHTML = customColors.filter(c => /^#[0-9a-f]{6}$/i.test(c)).map(c =>
+    `<div class="cp-saved-color"><button data-c="${c}" title="${c}" aria-label="Use saved color ${c}" style="--c:${c}"></button><button class="cp-remove" data-remove-color="${c}" title="Remove ${c}" aria-label="Remove saved color ${c}">×</button></div>`).join("");
+  if (CP) drawColor(false);
+}
+
+async function editCustomColor(color, remove = false) {
+  const session = CP;
+  if (!session || session.paletteSaving) return;
+  session.paletteEdited = true;
+  session.paletteSaving = true;
+  $("#cp-save-color").disabled = true;
+  try {
+    customColors = await invoke("save_color_swatch", { color, remove });
+    if (CP !== session) return;
+    renderCustomColors();
+    $("#cp-palette-status").textContent = remove ? "Color removed from your palette." : "Color saved for all devices.";
+  } catch (error) {
+    if (CP === session) $("#cp-palette-status").textContent = `Could not save palette: ${error}`;
+  } finally {
+    session.paletteSaving = false;
+    if (CP === session) $("#cp-save-color").disabled = false;
+  }
+}
+
+// Keep the existing device input/change handlers and save buttons, but route
+// every native color field (including dynamic microphone zones) to this picker.
+document.addEventListener("click", (event) => {
+  const input = event.target.closest('input[type="color"]');
+  if (!input || input.disabled) return;
+  event.preventDefault();
+  openColor({
+    initial: input.value,
+    label: input.labels?.[0]?.textContent.trim() || "Device color",
+    preview: () => {},
+    restore: () => input.focus(),
+    done: (hex) => {
+      if (!input.isConnected || input.disabled) return;
+      input.value = hex;
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      input.dispatchEvent(new Event("change", { bubbles: true }));
+      input.focus();
+    },
+  });
+}, true);
 
 function hsv2hex(h, s, v) {
   const f = (n) => { const k = (n + h / 60) % 6; return v - v * s * Math.max(0, Math.min(k, 4 - k, 1)); };
@@ -1049,8 +1145,19 @@ function openColor(target) {
   CP = { target, ...hex2hsv(target.initial || "#19E3CF") };
   $("#cp-bank").textContent = target.label || "";
   $("#cp-presets").innerHTML = COLOR_PRESETS.map(([n, c]) =>
-    `<button data-c="${c}" title="${t(n)}" style="--c:${c}"></button>`).join("");
+    `<button data-c="${c}" title="${t(n)} · ${c}" aria-label="${t(n)} ${c}" style="--c:${c}"></button>`).join("");
+  $("#cp-palette-status").textContent = "Saved colors are shared across all devices.";
+  $("#cp-save-color").disabled = false;
+  renderCustomColors();
   drawColor(false);
+  const session = CP;
+  invoke("color_palette").then(colors => {
+    if (CP !== session || session.paletteEdited) return;
+    customColors = colors;
+    renderCustomColors();
+  }).catch(error => {
+    if (CP === session) $("#cp-palette-status").textContent = `Could not load saved colors: ${error}`;
+  });
 }
 
 /** Redraw the dialog; `apply` also previews the colour on the G13 (and saves it). */
@@ -1069,7 +1176,10 @@ function drawColor(apply = true) {
   $("#cp-hue").value = Math.round(CP.h);
   $("#cp-swatch").style.background = hex;
   if (document.activeElement !== $("#cp-hex")) $("#cp-hex").value = hex;
-  $$("#cp-presets button").forEach((b) => b.classList.toggle("on", b.dataset.c === hex));
+  $$("#colorpick button[data-c]").forEach((b) => {
+    b.classList.toggle("on", b.dataset.c.toUpperCase() === hex);
+    b.setAttribute("aria-pressed", b.classList.contains("on"));
+  });
   if (apply) CP.target.preview(hex);
 }
 
@@ -1105,9 +1215,14 @@ function openBankColor() {
   });
 }
 
-$("#cp-presets").addEventListener("click", (e) => {
+$("#colorpick").addEventListener("click", (e) => {
+  const remove = e.target.closest("button[data-remove-color]");
+  if (remove) { editCustomColor(remove.dataset.removeColor, true); return; }
   const b = e.target.closest("button[data-c]");
   if (b) { Object.assign(CP, hex2hsv(b.dataset.c)); drawColor(); }
+});
+$("#cp-save-color").addEventListener("click", () => {
+  if (CP) editCustomColor(hsv2hex(CP.h, CP.s, CP.v));
 });
 $("#cp-hue").addEventListener("input", (e) => { CP.h = +e.target.value; drawColor(); });
 $("#cp-hex").addEventListener("input", (e) => {
@@ -1232,10 +1347,11 @@ async function boot() {
 
   $("#color-btn").addEventListener("click", openBankColor);
   $("#color-wheel").addEventListener("click", openBankColor);
-  Mouse.init();
-  Headset.init();
+  const initialDevices = [Mouse.init(), Headset.init()];
   Keyboard.init();
   Microphone.init();
+  FootSwitch.init();
+  Razer.init();
   $("#bright").addEventListener("input", (e) => {
     if (!S.base[S.bank]) S.base[S.bank] = { rgb: "#FFFFFF", bright: 100 };
     S.base[S.bank].bright = +e.target.value;
@@ -1253,7 +1369,12 @@ async function boot() {
     switch (ev.type) {
       case "key": Device.setLive(ev.key, ev.pressed); break;
       case "bank": S.bank = ev.bank; render(); break;
-      case "profile": S.activeId = ev.id; refreshProfiles(); break;
+      case "profile": {
+        S.activeId = ev.id; refreshProfiles();
+        if (S.dto && ev.id!==S.editId && !CP && !G13Macros.recording && !G13Macros.recordBusy &&
+            !$(".sheet.open:not(#app-profiles), .modal.open")) loadEdit(ev.id);
+        break;
+      }
       case "connected": S.connected = ev.value; if (ev.value) S.offlineEdit = false; render(); renderStatus(); break;
       case "record": Device.setRecording(ev.value); break;
       case "lcd": Device.setLcdFrame(ev.frame, S.dto ? lcdColor() : "#ffffff"); break;
@@ -1263,6 +1384,9 @@ async function boot() {
       case "headset": Headset.update(ev.status); break;
       case "keyboard": Keyboard.update(ev.status); break;
       case "microphone": Microphone.update(ev.status); break;
+      case "app_profiles": Razer.refreshProfiles(); break;
+      case "pedal": FootSwitch.update(ev.status); break;
+      case "razer": Razer.update(ev.status); break;
     }
   });
 
@@ -1272,9 +1396,14 @@ async function boot() {
   }).catch(() => {});
 
   S.status = await invoke("get_status");
+  S.connected = S.status.connected;
   Keyboard.update(S.status.keyboard);
   Microphone.update(S.status.microphone);
-  S.connected = S.status.connected;
+  FootSwitch.update(S.status.pedal);
+  Razer.update(S.status.razer);
+  await Promise.all([...initialDevices,Razer.refreshProfiles()]);
+  S.devicesReady = true;
+  refreshDeviceVisibility();
   S.activeId = S.status.active_profile;
   S.bank = S.status.bank || "M1";
   S.pinned = S.status.pinned || null;

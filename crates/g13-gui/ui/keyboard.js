@@ -99,12 +99,13 @@ const Keyboard = {
       this.savingRevision = this.status?.revision ?? 0;
       this.saving = true;
       this.renderButtons();
-      try { await invoke("apply_keyboard", { settings: this.draft }); }
+      try { await invoke("apply_keyboard", { settings: this.draft, appProfile:this.draftScope }); }
       catch (e) { this.saving = false; toast(String(e), true); this.renderButtons(); }
     });
   },
 
   loadDraft(settings) {
+    this.draftScope=this.status?.app_profile;
     this.draft = structuredClone(settings);
     this.draft.regular_keys ??= {};
     this.draft.regular_enabled ??= false;
@@ -141,7 +142,7 @@ const Keyboard = {
     this.savingRevision = this.status?.revision ?? 0;
     this.saving = true;
     this.renderButtons();
-    try { await invoke("switch_keyboard_bank", { bank }); }
+    try { await invoke("switch_keyboard_bank", { bank, appProfile:this.draftScope }); }
     catch (e) { this.saving = false; toast(String(e), true); this.renderButtons(); }
   },
 
@@ -159,7 +160,7 @@ const Keyboard = {
     if (!key || !this.draft) return;
     const bank = this.draft.profile.banks[this.bank] ??= {};
     openPickerFor({
-      label: key, sub: `G915 · ${this.bank}`, dance: true,
+      device:"g915", label: key, sub: `G915 · ${this.bank}`, dance: true,
       get: () => bank[key],
       set: (action) => { if (action == null) delete bank[key]; else bank[key] = action; this.changed(); },
       macros: () => this.draft.profile.macros,
@@ -229,7 +230,7 @@ const Keyboard = {
 
   pickRegular(key) {
     if (!this.draft || !this.status?.regular_supported) return;
-    openPickerFor({ label: KEY_LABELS[key] || key, sub: `Regular key · ${key}`, regular: true,
+    openPickerFor({ device:"g915", label: KEY_LABELS[key] || key, sub: `Regular key · ${key}`, regular: true,
       get: () => this.draft.regular_keys[key],
       set: (action) => { if (action == null) delete this.draft.regular_keys[key]; else this.draft.regular_keys[key] = action; this.changed(); },
       macros: () => this.draft.profile.macros,
@@ -266,7 +267,8 @@ const Keyboard = {
       if (!status.error) this.dirty = false;
       toast(status.message || "G915 disconnected before settings were applied", status.error || !status.connected);
     }
-    if (!this.dirty && !this.editor.recording && !this.editor.recordBusy) this.loadDraft(status.settings);
+    const picking = S.pick?.device === "g915" && $("#picker").classList.contains("open");
+    if (!this.dirty && !picking && !this.editor.recording && !this.editor.recordBusy) this.loadDraft(status.settings);
     this.render();
   },
 
@@ -284,14 +286,15 @@ const Keyboard = {
     $("#kb-controls").disabled = !this.status?.connected || this.saving;
     const recording = this.editor.recording || this.editor.recordBusy;
     const resume = this.draft?.regular_enabled && !this.status?.regular_active && Object.keys(this.draft?.regular_keys || {}).length > 0;
-    $("#kb-save").disabled = recording || (!this.dirty && !resume) || this.saving || !this.status?.connected;
+    $("#kb-save").disabled = recording || this.draftScope!==this.status?.app_profile || (!this.dirty && !resume) || this.saving || !this.status?.connected;
     $("#kb-reset").disabled = recording || !this.dirty || this.saving;
-    $("#kb-feedback").textContent = this.saving ? "Applying…" : this.dirty ? "Unsaved changes" : this.status?.message || "";
+    $("#kb-feedback").textContent = this.saving ? "Applying…" : this.dirty && this.draftScope!==this.status?.app_profile ? "Return to the app profile you were editing, or discard these edits." : this.dirty ? "Unsaved changes" : this.status?.message || "";
   },
 
   render() {
     const s = this.status;
     $$('.dev-tabs [data-dev="keyboard"]').forEach((tab) => tab.classList.toggle("off", !s?.connected));
+    refreshDeviceVisibility();
     $("#kb-state").textContent = s?.connected
       ? `${s.transport} · ${s.voltage_mv != null ? (s.voltage_mv / 1000).toFixed(2) + " V · " : ""}Active profile: ${s.bank}`
       : "G915 not detected. Wake the keyboard and connect USB, LIGHTSPEED, or Bluetooth.";

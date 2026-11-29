@@ -36,7 +36,7 @@ pub struct Backup {
 }
 
 /// Configuration files next to the `profiles` directory that a backup carries.
-pub const EXTRA_FILES: [&str; 6] = ["mouse-profiles.json", "headset-eq.json", "macros.json", "g915.json", "microphone.json", "lighting.json"];
+pub const EXTRA_FILES: [&str; 9] = ["mouse-profiles.json", "headset-eq.json", "macros.json", "g915.json", "microphone.json", "lighting.json", "razer.json", "app-profiles.json", "game-commands.json"];
 
 fn safe_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
@@ -83,10 +83,12 @@ pub fn collect(dir: &Path, settings: &Settings, autostart: bool) -> Result<Backu
 
 /// Write back the other configuration files of `backup` (the running mouse and
 /// headset threads read them again at the next start of the app).
-pub fn restore_files(dir: &Path, backup: &Backup) -> Result<(), String> {
+pub fn restore_files(dir: &Path, backup: &Backup, shared:Option<&g13_daemon::profiles::shared::Shared>) -> Result<(), String> {
     let config = dir.parent().ok_or("No configuration directory")?;
     for (name, text) in &backup.files {
-        if EXTRA_FILES.contains(&name.as_str()) {
+        if name=="app-profiles.json" && let Some(shared)=shared {
+            shared.restore(serde_json::from_str(text).map_err(|e|format!("Invalid app profiles: {e}"))?)?;
+        } else if EXTRA_FILES.contains(&name.as_str()) {
             let path = config.join(name);
             fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))?;
         }
@@ -180,7 +182,7 @@ pub fn write(path: &Path, backup: &Backup) -> Result<(), String> {
 
 /// Read and check a backup: right format, safe ids, every profile valid.
 pub fn parse(text: &str) -> Result<Backup, String> {
-    let b: Backup = serde_json::from_str(text.trim_start_matches('\u{feff}'))
+    let mut b: Backup = serde_json::from_str(text.trim_start_matches('\u{feff}'))
         .map_err(|e| format!("This file is not a G Nexus backup ({e})"))?;
     if b.format != FORMAT {
         return Err("This file is not a G Nexus backup".into());
@@ -196,6 +198,19 @@ pub fn parse(text: &str) -> Result<Backup, String> {
             return Err(format!("Invalid profile ID: {id:?}"));
         }
         g13_daemon::profiles::from_toml(text).map_err(|e| format!("Profile '{id}': {}", e.0))?;
+    }
+    use g13_daemon::profiles::shared::Library;
+    if let Some(contents)=b.files.get("app-profiles.json"){
+        let library:Library=serde_json::from_str(contents).map_err(|e|format!("Invalid app profiles: {e}"))?;
+        library.validate()?;
+    } else if ["razer.json","g915.json","microphone.json"].iter().any(|k|b.files.contains_key(*k)) {
+        fn legacy<T:serde::de::DeserializeOwned+Default>(b:&Backup,name:&str)->Result<T,String>{
+            b.files.get(name).map(|s|serde_json::from_str(s.trim_start_matches('\u{feff}'))).transpose()
+                .map(|v|v.unwrap_or_default()).map_err(|e|format!("Invalid {name}: {e}"))
+        }
+        let lib=Library::migrated(legacy(&b,"razer.json")?,legacy(&b,"g915.json")?,legacy(&b,"microphone.json")?);
+        lib.validate()?;
+        b.files.insert("app-profiles.json".into(),serde_json::to_string_pretty(&lib).map_err(|e|e.to_string())?);
     }
     Ok(b)
 }

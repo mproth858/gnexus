@@ -26,6 +26,98 @@ pub mod windows;
 #[cfg(target_os = "linux")]
 pub mod linux;
 
+/// Recognize timeout failures without relying on a localized error sentence.
+pub fn hid_timeout(error: &hidapi::HidError) -> bool {
+    if let hidapi::HidError::IoError { error } = error {
+        if error.kind() == std::io::ErrorKind::TimedOut {
+            return true;
+        }
+        #[cfg(windows)]
+        if error.raw_os_error() == Some(121) {
+            return true;
+        }
+    }
+    #[cfg(windows)]
+    if let hidapi::HidError::HidApiError { message } = error {
+        // The C backend includes GetLastError as an eight-digit hex code.
+        return message.to_ascii_lowercase().contains("(0x00000079)");
+    }
+    false
+}
+
+/// Pair HID++ short/long collections when the OS exposes separate handles.
+/// On hidraw platforms one handle already receives all report IDs.
+pub fn microphone_long_report(
+    api: &hidapi::HidApi,
+    info: &hidapi::DeviceInfo,
+    short: &hidapi::HidDevice,
+) -> Result<Option<hidapi::HidDevice>, String> {
+    #[cfg(windows)]
+    {
+        windows::hid_reports::microphone_long_report(api, info, short).map(Some)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (api, info, short);
+        Ok(None)
+    }
+}
+
+/// Additional Windows top-level collections carrying Naga DPI notifications.
+pub fn naga_notifications(
+    api: &hidapi::HidApi,
+    control: &hidapi::HidDevice,
+    pid: u16,
+) -> Vec<hidapi::HidDevice> {
+    #[cfg(windows)]
+    {
+        windows::hid_reports::naga_notifications(api, control, pid)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (api, control, pid);
+        Vec::new()
+    }
+}
+
+pub(crate) type NagaInput = Box<dyn Fn(KeyCode, bool, u32) + Send>;
+pub(crate) struct NagaKeys {
+    #[cfg(windows)]
+    inner: windows::naga_input::Input,
+}
+impl NagaKeys {
+    pub fn start(
+        api: &hidapi::HidApi,
+        control: &hidapi::HidDevice,
+        pid: u16,
+        output: NagaInput,
+    ) -> Result<Self, String> {
+        #[cfg(windows)]
+        {
+            Ok(Self {
+                inner: windows::naga_input::Input::start(windows::hid_reports::naga_keyboards(
+                    api, control, pid,
+                ), output)?,
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (api, control, pid, output);
+            Err("Naga button actions require Windows".into())
+        }
+    }
+    pub fn alive(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.inner.alive()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Errors
 // ---------------------------------------------------------------------------
@@ -158,8 +250,15 @@ pub struct CaptureLevel {
 }
 
 pub fn capture_level(name: &str) -> PlatformResult<Option<CaptureLevel>> {
-    #[cfg(windows)] { windows::audio::capture_level(name) }
-    #[cfg(not(windows))] { let _ = name; Ok(None) }
+    #[cfg(windows)]
+    {
+        windows::audio::capture_level(name)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = name;
+        Ok(None)
+    }
 }
 
 /// Volume of the playback device whose name contains `name` (`None`: no such device).
@@ -242,7 +341,9 @@ pub fn set_output_eq(name: &str, gains: &[f32]) -> PlatformResult {
 /// not what G13 Studio itself injects.
 pub trait InputRecorder: Send {
     /// Live event count when the backend supports it.
-    fn captured_count(&self) -> Option<usize> { None }
+    fn captured_count(&self) -> Option<usize> {
+        None
+    }
     /// Stop and return what was captured (time since the start, input).
     fn stop(self: Box<Self>) -> Vec<(std::time::Duration, crate::recording::Recorded)>;
 }
@@ -331,17 +432,19 @@ impl BackgroundWatcher {
         let latest = Arc::new(std::sync::Mutex::new(Ok(None)));
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (l, s) = (latest.clone(), stop.clone());
-        let spawned = std::thread::Builder::new().name("g13-focus".into()).spawn(move || {
-            while !s.load(Ordering::Relaxed) {
-                let r = inner.current();
-                let unsupported = matches!(r, Err(PlatformError::Unsupported(_)));
-                *l.lock().unwrap() = r;
-                if unsupported {
-                    break;
+        let spawned = std::thread::Builder::new()
+            .name("g13-focus".into())
+            .spawn(move || {
+                while !s.load(Ordering::Relaxed) {
+                    let r = inner.current();
+                    let unsupported = matches!(r, Err(PlatformError::Unsupported(_)));
+                    *l.lock().unwrap() = r;
+                    if unsupported {
+                        break;
+                    }
+                    std::thread::sleep(period);
                 }
-                std::thread::sleep(period);
-            }
-        });
+            });
         if let Err(e) = spawned {
             *latest.lock().unwrap() = Err(PlatformError::Os(format!("no foreground thread: {e}")));
         }
@@ -431,6 +534,12 @@ pub fn default_media_provider() -> Box<dyn MediaProvider> {
 pub mod temperatures;
 /// Time since Windows received keyboard or mouse input in this session.
 pub fn idle_time() -> Option<std::time::Duration> {
-    #[cfg(windows)] { windows::idle_time() }
-    #[cfg(not(windows))] { None }
+    #[cfg(windows)]
+    {
+        windows::idle_time()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
 }

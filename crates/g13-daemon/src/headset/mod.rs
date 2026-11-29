@@ -164,6 +164,7 @@ pub fn find_headsets(api: &HidApi) -> Vec<Headset> {
         let Ok(dev) = info.open_device(api) else { continue };
         let link = Link {
             dev,
+            long_report: None,
             index: logi_hidpp::DIRECT,
             timeout: crate::mouse::link::TIMEOUT,
             sw_id: logi_hidpp::SW_ID,

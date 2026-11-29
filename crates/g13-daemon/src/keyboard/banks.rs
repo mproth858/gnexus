@@ -52,8 +52,11 @@ pub fn key(bank: &str) -> Result<g13_core::G13Key, String> {
     }
 }
 
-pub fn from_mask(mask: u8) -> Option<&'static str> {
-    match mask { 1 => Some("M1"), 2 => Some("M2"), 4 => Some("M3"), _ => None }
+pub fn pressed_bank(previous: &mut u8, report: u8) -> Option<&'static str> {
+    let held = report & 0x07;
+    let pressed = held & !*previous;
+    *previous = held;
+    match pressed { 1 => Some("M1"), 2 => Some("M2"), 4 => Some("M3"), _ => None }
 }
 
 #[cfg(test)]
@@ -119,8 +122,15 @@ mod tests {
         settings.active_bank = "M4".into();
         assert!(settings.validate().is_err());
         assert!(key("M4").is_err());
-        assert_eq!(from_mask(2), Some("M2"));
-        assert_eq!(from_mask(0), None); // release, not a profile change
-        assert_eq!(from_mask(3), None); // ambiguous simultaneous press
+    }
+
+    #[test]
+    fn physical_bank_follows_new_presses_including_overlapping_keys() {
+        let mut held = 0;
+        let events: Vec<_> = [1, 3, 3, 1, 5, 4, 0, 0x82, 0]
+            .into_iter().filter_map(|mask| pressed_bank(&mut held, mask)).collect();
+        assert_eq!(events, ["M1", "M2", "M3", "M2"]);
+        assert_eq!(pressed_bank(&mut held, 3), None); // two simultaneous new keys
+        assert_eq!(pressed_bank(&mut held, 2), None); // only a release
     }
 }

@@ -26,7 +26,9 @@
 //!   exactly like our [`KeyCode`]s — no layout translation is needed.
 //! * Supported macro kinds: `keystroke` (one key or a chord), `mousefunction`
 //!   (clicks, back/forward), `hotkeys` copy/paste/cut, `function` media keys.
-//!   Others (multi-key sequences, text blocks, Lua scripts, layout-dependent
+//!   Game commands stored as `multikey` with one press/release chord (or only
+//!   key-down events for a held chord) are also supported.
+//!   Others (timed or multi-step sequences, text blocks, Lua scripts, layout-dependent
 //!   hotkeys such as undo) are reported, never guessed.
 
 use std::collections::HashMap;
@@ -162,7 +164,7 @@ fn norm(s: &str) -> String {
     s.chars().filter(|c| *c != '_' && *c != ' ').collect::<String>().to_ascii_uppercase()
 }
 
-fn lgs_to_key(name: &str) -> Option<KeyCode> {
+pub(super) fn lgs_to_key(name: &str) -> Option<KeyCode> {
     let n = norm(name);
     KEY_NAMES
         .iter()
@@ -294,10 +296,46 @@ fn sort_keys(b: &mut BankDto) {
     b.keys.sort_by(|a, _, c, _| order(a).cmp(&order(c)));
 }
 
-fn convert_macro(body: Option<roxmltree::Node<'_, '_>>) -> Result<ActionDto, String> {
+/// LGS game commands often encode an ordinary key/chord as `multikey`.
+/// Only collapse one press/release cycle, without timing or other events.
+/// Some built-in commands contain only key-down events; the engine releases
+/// these when the G-key is released. Reject partially released chords.
+/// A sequence must never silently become a simultaneous chord.
+fn convert_multikey(body: roxmltree::Node<'_, '_>) -> Result<ActionDto, String> {
+    let unsupported = || "Unsupported multikey sequence (requires a single key/chord without delays or partial releases)".to_string();
+    let mut keys = Vec::new();
+    let mut held = Vec::new();
+    let mut releasing = false;
+    for event in body.children().filter(|c| c.is_element()) {
+        if event.tag_name().name() != "key" {
+            return Err(unsupported());
+        }
+        let value = event.attribute("value").unwrap_or("");
+        let key = lgs_to_key(value).ok_or_else(|| format!("Unknown LGS key: '{value}'"))?;
+        match event.attribute("direction") {
+            Some("down") if !releasing && !held.contains(&key) => {
+                keys.push(key);
+                held.push(key);
+            }
+            Some("up") => {
+                let Some(index) = held.iter().position(|k| *k == key) else { return Err(unsupported()) };
+                releasing = true;
+                held.remove(index);
+            }
+            _ => return Err(unsupported()),
+        }
+    }
+    if keys.is_empty() || (releasing && !held.is_empty()) {
+        return Err(unsupported());
+    }
+    Ok(ActionDto::Chord(KeyChord::new(keys).to_string()))
+}
+
+pub(super) fn convert_macro(body: Option<roxmltree::Node<'_, '_>>) -> Result<ActionDto, String> {
     let Some(body) = body else { return Err("macro vide".into()) };
     let task = || body.children().find(|c| c.tag_name().name() == "do").and_then(|d| d.attribute("task")).unwrap_or("");
     match body.tag_name().name() {
+        "multikey" => convert_multikey(body),
         "keystroke" => {
             let mut keys = Vec::new();
             for k in body.children().filter(|c| c.tag_name().name() == "key") {
@@ -373,6 +411,7 @@ fn guid(counter: &mut u64) -> String {
 /// Body of an LGS `<macro>` for one of our actions, or why it can't be exported.
 fn export_action(a: &ActionDto) -> Result<(String, String), String> {
     match a {
+        ActionDto::GameCommand { keys, .. } => export_action(&ActionDto::Chord(keys.clone())),
         ActionDto::Lighting { .. } => Err("Lighting source actions require G Nexus and cannot be exported to LGS".into()),
         ActionDto::Chord(s) => {
             let chord = KeyChord::parse(s).ok_or_else(|| format!("Invalid shortcut '{s}'"))?;
@@ -561,6 +600,76 @@ mod tests {
             assert_eq!(a, b, "{bank:?}");
         }
         assert_eq!(back.dto.rules, original.rules);
+    }
+
+    #[test]
+    fn imports_game_commands_encoded_as_multikey() {
+        // Same event structure as LGS's built-in WoW hot bar commands.
+        // Names are labels only: the recorded keys determine the binding.
+        let mut macros = String::new();
+        let mut assignments = String::new();
+        let slots = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "MINUS", "EQUAL"];
+        for (index, value) in slots.iter().enumerate() {
+            let id = index + 1;
+            write!(macros, r#"<macro guid="{{slot-{id}}}" name="Hot Bar Slot {value}">
+                <multikey xmlns="http://www.logitech.com/Cassandra/2010.1/Macros/MultiKey">
+                    <key value="{value}" direction="down"/><key value="{value}" direction="up"/>
+                </multikey></macro>"#).unwrap();
+            write!(assignments, r#"<assignment contextid="G{id}" macroguid="{{SLOT-{id}}}" shiftstate="1" original="true" backup="false"/>"#).unwrap();
+        }
+        macros.push_str(r#"<macro guid="{pet}" name="Pet Attack"><multikey>
+            <key value="LCTRL" direction="down"/><key value="1" direction="down"/>
+            <key value="1" direction="up"/><key value="LCTRL" direction="up"/>
+            </multikey></macro>
+            <macro guid="{move}" name="Move Forward"><multikey><key value="W" direction="down"/></multikey></macro>
+            <macro guid="{custom}" name="Hot Bar Slot 1"><multikey>
+            <key value="F8" direction="down"/><key value="F8" direction="up"/></multikey></macro>"#);
+        assignments.push_str(r#"<assignment contextid="G13" macroguid="{pet}" shiftstate="2"/>
+            <assignment contextid="G26" macroguid="{move}" shiftstate="3"/>
+            <assignment contextid="G1" macroguid="{custom}" shiftstate="2"/>"#);
+        let xml = format!(r#"<profiles><profile name="Game commands"><macros>{macros}</macros>
+            <assignments devicecategory="{G13_CATEGORY}">{assignments}</assignments></profile></profiles>"#);
+        let imported = import(&xml).unwrap();
+        assert!(imported.skipped.is_empty(), "{:?}", imported.skipped);
+        for (index, value) in slots.iter().enumerate() {
+            let expected = serde_json::to_string(lgs_to_key(value).unwrap().name()).unwrap();
+            assert_eq!(key(&imported.dto, MBank::M1, &format!("G{}", index + 1)), Some(expected));
+        }
+        assert_eq!(key(&imported.dto, MBank::M2, "G13").as_deref(), Some(r#""LeftCtrl+1""#));
+        assert_eq!(key(&imported.dto, MBank::M3, "STICK_UP").as_deref(), Some(r#""W""#));
+        assert_eq!(key(&imported.dto, MBank::M2, "G1").as_deref(), Some(r#""F8""#));
+        from_dto(imported.dto.clone()).unwrap();
+        let (exported, skipped) = export(&imported.dto);
+        assert!(skipped.is_empty());
+        let back = import(&exported).unwrap();
+        assert!(back.skipped.is_empty());
+        for bank in MBank::ALL {
+            assert_eq!(serde_json::to_value(&back.dto.banks.get(bank).keys).unwrap(),
+                       serde_json::to_value(&imported.dto.banks.get(bank).keys).unwrap());
+        }
+    }
+
+    #[test]
+    fn multikey_does_not_flatten_sequences_or_invalid_events() {
+        for events in [
+            "",
+            r#"<key value="1" direction="up"/>"#,
+            r#"<key value="1"/>"#,
+            r#"<key value="1" direction="sideways"/>"#,
+            r#"<key value="UNKNOWN" direction="down"/>"#,
+            r#"<key value="1" direction="down"/><key value="1" direction="down"/>"#,
+            r#"<key value="1" direction="down"/><key value="2" direction="up"/>"#,
+            r#"<key value="1" direction="down"/><key value="1" direction="up"/><key value="1" direction="up"/>"#,
+            r#"<key value="LCTRL" direction="down"/><key value="1" direction="down"/><key value="1" direction="up"/>"#,
+            r#"<key value="1" direction="down"/><delay milliseconds="50"/><key value="1" direction="up"/>"#,
+            r#"<key value="1" direction="down"/><key value="1" direction="up"/><key value="2" direction="down"/><key value="2" direction="up"/>"#,
+            r#"<key value="1" direction="down"/><key value="1" direction="up"/><key value="1" direction="down"/><key value="1" direction="up"/>"#,
+            r#"<mousebutton button="left" direction="down"/><mousebutton button="left" direction="up"/>"#,
+        ] {
+            let xml = format!("<multikey>{events}</multikey>");
+            let doc = roxmltree::Document::parse(&xml).unwrap();
+            assert!(convert_macro(Some(doc.root_element())).is_err(), "must not flatten: {events}");
+        }
     }
 
     #[test]

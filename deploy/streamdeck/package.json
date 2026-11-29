@@ -1,0 +1,12 @@
+{
+  "name": "gnexus-stream-deck",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "node test.mjs",
+    "pack": "streamdeck pack ../../target/streamdeck/org.gnexus.lighting.sdPlugin --output ../../target/streamdeck --force"
+  },
+  "dependencies": { "@elgato/streamdeck": "3.0.6" },
+  "devDependencies": { "@elgato/cli": "1.10.5", "esbuild": "0.28.2" }
+}

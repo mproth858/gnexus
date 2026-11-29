@@ -27,8 +27,9 @@ const Microphone = {
       this.dirty = true;
       this.renderButtons();
     });
-    $("#mic-lighting-save").addEventListener("click", () => this.send("set_microphone_lighting", { settings: this.draft }, "lighting"));
+    $("#mic-lighting-save").addEventListener("click", () => this.send("set_microphone_lighting", { settings: this.draft, appProfile:this.draftScope }, "lighting"));
     $("#mic-lighting-reset").addEventListener("click", () => {
+      this.draftScope=this.status?.app_profile;
       this.draft = structuredClone(this.status?.settings || { colors: null });
       this.dirty = false;
       this.renderLighting(true);
@@ -59,7 +60,7 @@ const Microphone = {
       }
       toast(status.message || "Yeti GX disconnected before the setting was confirmed", status.error || !status.connected);
     }
-    if (!this.dirty) this.draft = structuredClone(status.settings);
+    if (!this.dirty) {this.draftScope=status.app_profile;this.draft = structuredClone(status.settings);}
     this.render();
   },
 
@@ -82,15 +83,16 @@ const Microphone = {
     $("#mic-gain-apply").disabled = unavailable || status?.gain == null || !this.gainDirty;
     $("#mic-mute").disabled = unavailable || status?.muted == null;
     $("#mic-lock").disabled = unavailable || status?.smart_lock == null;
-    $("#mic-lighting-save").disabled = unavailable || (!this.dirty && !(this.draft.colors != null && !status?.lighting_active));
+    $("#mic-lighting-save").disabled = unavailable || this.draftScope!==status?.app_profile || (!this.dirty && !(this.draft.colors != null && !status?.lighting_active));
     $("#mic-lighting-reset").disabled = this.sending || !this.dirty;
-    $("#mic-feedback").textContent = this.sending ? "Waiting for microphone confirmation…" : this.dirty ? "Unsaved lighting changes" : status?.message || "";
+    $("#mic-feedback").textContent = this.sending ? "Waiting for microphone confirmation…" : this.dirty && this.draftScope!==status?.app_profile ? "Return to the app profile you were editing, or discard these lighting edits." : this.dirty ? "Unsaved lighting changes" : status?.message || "";
     $("#mic-feedback").classList.toggle("error", !!status?.error);
   },
 
   render() {
     const status = this.status;
     $$('.dev-tabs [data-dev="microphone"]').forEach(tab => tab.classList.toggle("off", !status?.connected));
+    refreshDeviceVisibility();
     $("#mic-state").textContent = status?.connected ? "USB connected · Yeti GX" : status?.message || "Yeti GX not connected. Connect the microphone using USB.";
     if (!this.gainDirty && !this.sending) {
       $("#mic-gain").value = status?.gain ?? 50;

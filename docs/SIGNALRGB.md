@@ -6,16 +6,32 @@ native USB plugins must be disabled for these same devices: there must be one
 hardware controller, otherwise the applications can overwrite each other.
 SignalRGB continues controlling your other PC lighting normally.
 
-The add-on and Windows build have automated coverage. Running the add-on in
-SignalRGB and streaming to physical devices still require validation on HAL.
-Yeti GX RGB support also awaits its first physical test.
+The add-on and Windows build have automated coverage. On HAL on 2026-11-04,
+incoming streams were verified and the user confirmed physical bridge output
+on the G13, the Yeti GX ring (a red test on zone ID 0), and the G915 after raising
+SignalRGB's layout brightness from 10% to 100%. The ring also passed a direct
+G Nexus blue test. After clearing the temporary red overrides, the user confirmed
+all three devices animate through the bridge and that selecting Use G Nexus
+restores all three devices' saved colors. A one-minute Automatic test also passed:
+all three animated after idle and restored their saved colors on mouse activity.
+The normal ten-minute timeout was restored afterward.
+
+On 2026-11-05, the user also confirmed stream-loss fallback on all four selected
+devices (G13, G915, Yeti GX and Naga V2 Pro): after selecting Use SignalRGB and
+fully exiting SignalRGB, all four returned to their saved G Nexus colors.
+Transient G915 write and Naga feature-report timeout warnings appeared during
+the transition and subsequently cleared. SignalRGB was reopened, its original
+minimize-to-tray preference restored, and bridge streams resumed. Its pending
+update applied on restart (2.5.84 to 2.5.86). G Nexus was left in Automatic mode
+with the normal ten-minute timeout.
 
 ## One-time setup on HAL
 
 1. Extract the complete preview ZIP. Keep `WebView2Loader.dll` beside the app.
 2. Quit the old G Nexus through its system-tray menu and open this build.
-3. In SignalRGB, disable the original physical G915, G13, G502 X PLUS and
-   Yeti GX devices that G Nexus will manage. Do not disable unrelated PC devices.
+3. In SignalRGB, disable the original physical G915, G13, G502 X PLUS,
+   Yeti GX and Naga V2 Pro devices that G Nexus will manage (both wired and
+   receiver entries for the Naga). Do not disable unrelated PC devices.
    Whitelist G Nexus in SignalRGB's conflicting-program settings if it appears.
 4. Copy `SignalRGB/GNexus.js` and `SignalRGB/GNexus.qml` from the preview into
    your SignalRGB user plugin directory, normally
@@ -59,19 +75,31 @@ it does not need your account credentials or change SignalRGB's global canvas.
 In a G13/G915 G-key or G915 regular-key assignment, open **MACROS**, then select
 **Use SignalRGB lighting**, **Use G Nexus lighting**, or **Automatic lighting**.
 These are one-shot lighting actions; they do not synthesize a shortcut.
+The Naga PC-controls preview offers the same actions in its button picker.
+Naga profiles, macros and DPI remain independent of the lighting source; see
+[RAZER_NAGA.md](RAZER_NAGA.md) for the pending controls test checklist.
 
-For Stream Deck, use **System → Open** to run your installed `g13-studio.exe`
-with one of these arguments (or put the complete command in a shortcut):
+The **Lighting** switch at the top of the main window applies to all devices
+selected in **Settings → Lighting**. Choose **G Nexus** for saved colors,
+**SignalRGB** for the incoming stream, or **Auto** to resume your idle timer.
 
-```text
-"C:\path\to\g13-studio.exe" --lighting signalrgb
-"C:\path\to\g13-studio.exe" --lighting nexus
-"C:\path\to\g13-studio.exe" --lighting auto
-```
+To assign one Stream Deck key on Windows (Stream Deck 7.1 or later):
 
-G Nexus must already be running. These commands use its local control channel,
-return success/failure, and exit before starting any HID threads. They do not
-open another main window. Paths in these examples are placeholders.
+1. In G Nexus, open **Settings → Lighting** and click **Install Stream Deck action**.
+   Accept the installation in Stream Deck. The transfer ZIP also contains the
+   same `org.gnexus.lighting.streamDeckPlugin` file for direct installation.
+2. In Stream Deck, find **G Nexus → Toggle Lighting** and drag it onto a key.
+3. With the bridge enabled and G Nexus running, press the key to switch sources.
+   Press it again to switch back. In Auto, the first press selects the opposite
+   of the current source. Select **Auto** in G Nexus to resume idle switching.
+
+The key displays the selection, including changes made inside the app. It
+indicates when the bridge is off, G Nexus is offline, or SignalRGB is selected
+and waiting for a stream.
+
+Shortcuts and scripts can also run the installed `"G Nexus.exe" --lighting toggle`.
+The options `nexus`, `signalrgb`, and `auto` select a specific mode. The app
+must already be running. The command exits after receiving the app's reply.
 
 ## Device limits
 
@@ -80,7 +108,8 @@ open another main window. Paths in these examples are placeholders.
 | G915 original full size | Individual key/media/G-key/logo colors using the existing physical layout; firmware ignores absent LED positions. ANSI layout is used for the preview, with the ISO extra key included. |
 | G13 | One backlight color; its LCD stays under G Nexus control. |
 | G502 X PLUS | Eight individual LEDs in firmware order; fine orientation on the SignalRGB canvas needs physical validation. |
-| Yeti GX | Two numbered zones, filtered to those actually discovered; RGB protocol/zone placement still needs hardware validation. |
+| Yeti GX | Two numbered zones, filtered to those supporting static color. Zone ID 0 is the ring, physically confirmed through the bridge on HAL. Zone ID 1 has no static effect and its physical mapping remains unverified. |
+| Razer Naga V2 Pro (RZ01-0440) | Logo (ID 4) and side panel (ID 5), wired USB or original receiver. Add-on 1.1.0; direct saved green, SignalRGB animation, manual return to saved green and one-minute Automatic idle/activity switching confirmed on both wired zones. Normal ten-minute timeout restored. Quit Synapse and disable both native SignalRGB transports. See [RAZER_NAGA.md](RAZER_NAGA.md). |
 | PRO X Wireless | No controllable RGB lighting; audio controls continue normally. |
 
 The first preview updates hardware at up to roughly 10 frames per second,
@@ -103,6 +132,13 @@ For flickering, ensure SignalRGB's original physical device plugin is disabled,
 G HUB is closed, and Windows Dynamic Lighting is not also managing the device.
 Turning the bridge off restores the G Nexus source; the normal lighting settings
 are never replaced by streamed frames.
+
+If streams are present but lighting looks off or very dim, check SignalRGB's
+**Layout Brightness** as well as each virtual device's **Device Brightness**.
+On HAL, layout brightness was 10% while device brightness was 100%; captured
+frames peaked at only 25/255 per channel. Raising layout brightness to 100%
+made the G915 visibly work. Temporary LED Painting overrides should be erased
+after solid-color tests so those LEDs follow the live canvas again.
 
 ## Sources and development
 

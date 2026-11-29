@@ -122,6 +122,8 @@ pub struct BankDto {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum ActionDto {
+    /// A named game command, resolved to physical keys when selected.
+    GameCommand { command: String, keys: String },
     Lighting { lighting: crate::lighting::Mode },
     Chord(String),
     Mouse {
@@ -285,6 +287,7 @@ pub fn from_dto(dto: FileDto) -> Result<ProfileDoc, ProfileError> {
 
 pub(crate) fn parse_action(a: &ActionDto, macros: &IndexMap<String, Arc<Macro>>) -> Result<Action, String> {
     Ok(match a {
+        ActionDto::GameCommand { keys, .. } => Action::Key(KeyChord::parse(keys).ok_or_else(|| format!("invalid game command keys {keys:?}"))?),
         ActionDto::Lighting { lighting } => Action::Lighting(*lighting),
         ActionDto::Chord(s) => Action::Key(KeyChord::parse(s).ok_or_else(|| format!("invalid key/chord {s:?}"))?),
         ActionDto::Mouse { mouse } => {

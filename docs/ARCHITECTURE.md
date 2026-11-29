@@ -1,5 +1,86 @@
 # Architecture — `g13-daemon` et G13 Studio
 
+## Naga stale DPI-stage selection (1.1.5, 2026-11-22)
+
+HAL's firmware 2.50 returned active stage 4 with only three valid stage records
+(3600, 4600 and 6400 DPI), in both storage reads. The independent sensor getter
+reported 3200 DPI. Rejecting the out-of-range selection prevented mode recovery
+and restoration of the original wheel-click binding.
+
+`restore_stages` now receives the captured DPI and preserves all stage records
+while repairing an invalid selection: choose the stage matching both captured
+axes, or the first valid stage when the current DPI is outside the table. Valid
+selections are retained. Callers still restore the independent DPI after the
+volatile stage/mode operations. Empty/oversized counts, truncated tables, wrong
+commands and invalid DPI values still fail. Tests include the captured HAL
+payload, stale-mode/journal recovery and profile application/restoration.
+
+Blocked recovery/apply operations now log their error at warning level so a
+`RUST_LOG=warn` launch does not hide the reason. The read-only control-state probe
+also reports current/stored stage payloads and the wheel-click assignment.
+
+## Naga stale driver-mode recovery (1.1.4, 2026-11-22)
+
+HAL reported mode `03 00` over wired USB after G Nexus and Synapse had both
+closed, with a wheel-click original pending in the recovery journal. The old
+recovery guard treated any nonzero mode as proof that Synapse was open and
+refused restoration. `protocol::ensure_normal_mode` now handles known mode 3
+after the owner has checked the competing-app gate: it snapshots valid stages
+and DPI, requests normal mode once, verifies the change, restores sensitivity
+even after a failed acknowledgement, then verifies normal mode and DPI again.
+Unknown modes and unreadable snapshots cause no writes. Unconfirmed mode or
+sensitivity restoration blocks new button writes and preserves pending originals.
+Both pending-journal recovery and the first controls snapshot use this helper.
+The normal-mode fast path and Synapse process gating are retained.
+
+`naga_probe --control-state` reports only firmware, mode, side plate and DPI for
+the preferred transport. It changes no settings and reads no keyboard input;
+run it while G Nexus is closed. Recovery and control-apply transitions are logged
+without serials or key events, making successful recovery observable without UI
+automation.
+
+## Naga scroll-mode guard (1.1.3, 2026-11-22)
+
+The earlier Naga editor exposed slot `0x6a` (106) as a remappable scroll-mode
+button. On the user's work PC with wired USB and the 12-button plate, setting
+it to Disabled caused a `02/8c` failure during the pre-write snapshot and paused
+the whole control profile. Lighting continued working. The user confirmed that
+returning this slot to Original in both profiles restored the other mappings.
+
+The editor now shows this slot as Original with remapping unavailable. Profile
+deserialization removes legacy overrides for this slot, including backup imports
+and older IPC clients, while preserving the other mappings, macros and DPI.
+The next save omits the obsolete override. The native binding plan also excludes
+it for profiles constructed in memory, so it consumes no software-action slot
+and never causes a new binding query or write. Recovery journals still recognize
+the ID and retain any original records; this migration never discards originals.
+Regression checks cover old profiles, fixed editor state across plate/profile
+changes and saves, and native apply/restoration against a transport that rejects
+any access to `0x6a`.
+
+## Connected-device navigation (2026-11-18)
+
+The main window and overlay show only devices whose runtime status reports
+`connected`. `refreshDeviceVisibility` in `ui/headset.js` reconciles all device
+tabs and device-specific Settings categories after each availability change.
+Initial selection waits for the first device snapshots, preserving G13 as the
+default when connected instead of depending on response order.
+If the selected device disconnects, it selects the first connected device;
+reconnection preserves an existing connected selection. With no devices, an
+empty state replaces device controls while general Settings remain accessible.
+Leaving a device also cancels its macro recording. Device configuration files
+are retained, so reconnecting restores access to the saved profiles.
+
+Lighting Settings hide disconnected device choices and stream diagnostics,
+without clearing their saved bridge selections. A `devices-changed` event
+updates those choices when hardware reconnects. The mock backend accepts
+`nog13`, `nomouse`, `nohs`, `nokb`, `nomic` and `nonaga` query flags;
+`tools/connected_devices_smoke.cjs` covers startup, hot-plug selection, overlay,
+empty states and preservation of hidden bridge choices.
+
+Windows installers and optional personal settings-transfer ZIPs are built by
+`tools/package-windows.ps1`; see [WINDOWS_PACKAGE.md](WINDOWS_PACKAGE.md).
+
 ## Vue d'ensemble
 
 ```
@@ -179,6 +260,15 @@ l'application refuse elle-même une deuxième instance (plugin single-instance).
 - **Paramètres** (roue dentée) : lancer au démarrage de Windows (plugin autostart, clé `Run` ;
   lancé avec `--autostart`), rester réduit dans la zone de notification dans ce cas, fermer la
   fenêtre = la cacher. Quitter : menu de l'icône de notification (relâche tout avant de sortir).
+- **HAL Windows deployment (2026-11-13)**: release 1.1.2 is deployed to
+  `%LOCALAPPDATA%\Programs\G Nexus\g13-studio.exe`, alongside `WebView2Loader.dll`.
+  The current-user `Run` entry **G Nexus** targets that quoted executable with
+  `--autostart`; its startup approval is enabled and `studio.json` has
+  `start_minimized: true`. The Start menu shortcut targets the same installed copy.
+  `deployment.json` in the app folder records the source build and file hashes.
+  The release build, installed dependency-loading smoke check and startup
+  registration were verified; a Windows sign-in test is still pending. Future
+  deployments should update this installed copy rather than register a build folder.
 - **Libellés** : le catalogue affiche ce que produit le clavier choisi (AZERTY : rangée des chiffres
   `&` `é` `"`…, le chiffre en petit) mais enregistre les noms `KeyCode` (positions physiques),
   donc un profil reste le même quelle que soit la disposition affichée. Au démarrage, l'UI compare
@@ -297,6 +387,15 @@ ou de profil. Après une reconnexion, l'image est renvoyée.
 - **G13 Studio** : l'écran du dessin affiche l'image réelle (canvas 160×43, `image-rendering:
   pixelated`), teintée de la couleur du menu.
 
+## Shared color palette
+
+The shared color dialog provides twelve presets and a persistent custom palette.
+G915 base/per-key fields, Naga zones and dynamic microphone zones open the same
+dialog as the G13 and Logitech mouse. Native color fields receive input/change
+events only on Apply, preserving each device's existing save workflow. Swatches
+are stored in `Settings.custom_colors` (and configuration backups); palette
+commands merge individual additions/removals under the settings lock.
+
 ## Overlay en jeu
 
 Une touche G réservée (paramètres, G25 = clic du stick par défaut, « Désactivé » possible) ouvre un
@@ -304,6 +403,9 @@ panneau compact par-dessus le jeu pour reconfigurer à la volée.
 
 - **Moteur** : `Engine::set_overlay_key` / `RuntimeOptions::overlay_key` / `Request::SetOverlayKey` :
   la touche n'exécute plus son affectation, elle émet `UiEvent::OverlayToggle`.
+  Assigning an action to that key clears the shortcut in `studio.json` and in the
+  running engine. `save_profile` detects changed bindings in any bank and accepts
+  explicit `assignedKeys` for same-value assignments; unrelated edits do not clear it.
 - **Fenêtre** `overlay` (Tauri) : sans bordure, transparente hors de la carte, toujours au premier
   plan, hors barre des tâches, créée cachée ; même page que la fenêtre principale en mode `#overlay`
   (CSS `html.overlay`). Placée sur l'écran de la souris, ≈ 780 px × 90 % de la hauteur, à gauche,
@@ -744,16 +846,89 @@ profil 1). Les actions de profil G13 Studio ne sont actives qu'en temps réel.
 | `contextid` G1–G25 · G26 / G27 / G28 / G29 | G1–G25 (G25 = clic stick) · stick haut / droite / bas / gauche |
 | affectation `backup="false"` (personnalisée avant d'origine) | active ; `backup="true"` = ancienne valeur gardée par LGS, ignorée |
 | `<keystroke>` (une ou plusieurs `<key value>`) | touche / combinaison — noms LGS = positions physiques US, comme `KeyCode` |
+| `<multikey>` avec une seule pression/relâche de touche ou combinaison, ou uniquement des pressions | touche / combinaison (commandes de jeu LGS, par exemple WoW « Hot Bar Slot 1 » → `1`) ; relâchement géré par le moteur |
 | `<mousefunction>` leftclick / rightclick / middleclick / back / forward | boutons souris |
 | `<hotkeys>` copy / paste / cut | Ctrl+C / V / X |
 | `<function>` média | touches média |
 | `<backlight devicemodel="…G13"><mode color shiftstate>` | couleur de chaque menu |
 | `<target path>` (sauf `LCORE.EXE`) | application associée (nom de l'exe) |
 
-Non converti, et listé dans un rapport plutôt que deviné : macros à séquence (`multikey`), blocs de
+Non converti, et listé dans un rapport plutôt que deviné : macros `multikey` à plusieurs étapes,
+délais, événements non clavier ou relâchements partiels, blocs de
 texte, scripts Lua, raccourcis dépendant de la disposition (`undo`, …) ; à l'export : molette,
 macros à étapes et boutons de manette. Les noms LGS des touches rares (pavé numérique, touches spéciales) suivent la
 nomenclature de l'API Lua de LGS : l'import accepte plusieurs variantes.
+
+Les commandes intégrées de LGS sont consultables dans son installation Windows :
+`Resources/Profile/GameDatabase.xml` (version locale 9.04.049 : 645 jeux, 25 487 commandes ;
+WoW : 36 commandes et 29 affectations G13). Les exports incluent les définitions des commandes
+avec les mêmes GUID : l'import utilise leurs événements réels, jamais le libellé ni un raccourci
+présumé. Les personnalisations de l'export restent donc prioritaires ; LGS n'est pas requis à
+l'exécution. Ce catalogue historique ne décrit pas les raccourcis modifiés dans le jeu.
+
+### Logitech game-command library
+
+`profiles/game_catalog.rs` converts LGS stock/personal XML and G HUB stock JSON/personal
+settings into a portable catalog. `g13-gui/src/game_catalog.rs` discovers installed files:
+LGS `Resources/Profile/GameDatabase.xml`, LGS's local `profiles` directory, G HUB
+`data/applications.json`, and `%LOCALAPPDATA%/LGHUB/settings.db`. The SQLite connection
+uses `SQLITE_OPEN_READ_ONLY`, so it sees committed WAL data without changing G HUB settings.
+Only game names, input commands, original assignment locations and executable rules are
+retained. Account, telemetry, audio and lighting settings are not imported.
+
+The resulting `game-commands.json` lives beside the profiles directory and is included in
+configuration backups. Missing/unreadable sources retain previously cached commands with a
+visible notice. Refresh reads the local installations again; no proprietary catalog or
+personal profile is bundled in the repository. Stock editions with shared GUIDs remain
+separate entries. The local scan contains 645 LGS stock, 845 G HUB stock, 2 LGS personal and
+13 G HUB personal profiles.
+
+The shared assignment picker has a **GAME COMMANDS** tab: source filter, game/profile search,
+command search, resolved keys and optional original slots/sequence preview. **GAME PROFILES**
+opens the same library to create a new G13 profile. LGS layouts preserve active/custom
+assignments across M1–M3; G HUB entries start with unassigned G13 controls because their
+G915/G604/G502 button numbers have different meanings. They expose the user's named commands
+and macros for manual placement, with game executable rules when available.
+
+The Naga page also has **Game profiles**, using the same catalog with a
+**Create Naga profile** action. It prepares a draft with the edited profile's
+DPI stages/default/shift/polling, executable-only application rules reduced to
+case-insensitive unique basenames, and original mouse button functions. Rules
+requiring window-title matching are not broadened into executable-only matches.
+Existing game profiles are reopened rather than duplicated; the 32-profile cap
+still applies. New templates do not copy a keyboard's button positions or the
+previous Naga profile's test macros. The user assigns named actions and explicitly
+saves controls; automatic profile switching remains a separate choice.
+
+`razer::config::Profile.game_catalog_id` is optional, bounded metadata pointing
+the Naga action picker back to that game's catalog entry. Old settings without
+the field still load. Linked profiles open **GAME COMMANDS** directly and clear
+unrelated searches/source filters. A missing catalog entry asks the user to choose
+a game rather than displaying another game's commands as the default. Named
+chords keep their labels and use native Naga keyboard assignments where possible;
+supported sequences are copied into that Naga profile's macros automatically.
+Tests cover settings compatibility, native named chords without a macro, template
+creation/draft isolation, application-rule normalization, sequence copies,
+profile reuse/limits, saved game context, missing entries and narrow layouts.
+
+Keyboard commands are saved as `{command = "Hot Bar Slot 1", keys = "1"}`. The DTO retains
+the label and resolves the physical chord into the existing engine action (the engine's
+reverse serialization uses plain chords). Runtime key-release behavior is unchanged. LGS
+export resolves these objects to ordinary keystrokes. Other input commands use existing DTO
+types; recorded sequences are copied as uniquely named macros, preserving delays and never
+overwriting a different macro. Mouse onboard targets receive plain chords and cannot select
+sequences without software mode. Named chords still use Naga's native keyboard path.
+
+LGS keyboard/mouse sequences with balanced input events are supported by the library. G HUB
+KEYSTROKE cards use keyboard-page HID codes and modifier arrays; simple keyboard SEQUENCE
+cards preserve explicit delay components. G HUB toggle/held/press-release sequences,
+integration actions and unresolved device functions are shown as unavailable, never partially
+converted. Tests cover XML precedence, multi-profile catalogs, label persistence, HID
+modifiers, sequences, unsupported events, current-WAL reads, and picker assignment/save/
+reload, name collisions, profile creation, source errors and narrow layouts. UI checks:
+`node tools/game_commands_smoke.cjs` (Playwright from `target/ui-test`). The optional native
+`game_catalog::tests::installed_catalogs` test uses `GNEXUS_CATALOG_TEST_DIR` for its sanitized
+cache and leaves the source installations untouched.
 
 ## Profils
 
@@ -1038,8 +1213,15 @@ string argument to an empty path when calling File.Replace.
 
 ## Yeti GX microphone
 
-`microphone/mod.rs` owns the Yeti GX 046d:0afc vendor HID collection (0xff43) on
-its own worker. `UiEvent::Microphone` feeds the native status cache and the new
+`microphone/mod.rs` owns the Yeti GX 046d:0afc vendor HID collections (0xff43) on
+its own worker. On Windows, `platform/windows/hid_reports.rs` pairs usage 0701
+(short reports) with 0702 (long reports) using their Windows container ID and USB
+interface. `Link` sends each report to its matching handle and polls both within
+one reply deadline: a short audio query returns a long reply. Both handles and
+their notification queue stay on the microphone worker. Other devices and Linux
+retain the single-handle transport. HAL read-only probing confirmed microphone
+field readback and RGB discovery after this correction.
+`UiEvent::Microphone` feeds the native status cache and the new
 `ui/microphone.js` page. Tauri commands enqueue hardware controls or RGB settings;
 no audio/device work blocks the input engine. Root/field queries use the new
 `Link::call_short`, which shares the existing long-report reply matcher and
@@ -1049,7 +1231,9 @@ notification queue. Existing mouse/keyboard callers keep their long reports.
 published firmware 2.00 captures. Audio controls are read back after writes;
 notifications cause another read because their value offset differs. No saved
 audio setting is replayed, especially unmute. RGB static effects are discovered
-per cluster at runtime; the mic's physical ring/logo mapping is pending testing.
+per cluster at runtime. On HAL, the user confirmed zone 0 / static effect 0
+controls the ring (blue test, 2026-11-04). Zone 1 has no advertised static effect;
+its physical mapping and control remain unverified.
 Only RGB persists in `microphone.json`, included in backups. G HUB gates writes
 and releases RGB ownership; shutdown/disconnect never changes audio mute/gain.
 
@@ -1059,7 +1243,7 @@ headset playback path still uses eRender; capture uses eCapture separately.
 The browser checks editing/confirmation, meter refresh without replacing color
 inputs, independent zone colors, muted-state preservation, missing hardware,
 and minimum-width layout. `yeti_gx_probe` provides a read-only hardware inventory
-for the first real-device validation, documented in [YETI_GX.md](YETI_GX.md).
+including raw per-zone/effect replies, documented in [YETI_GX.md](YETI_GX.md).
 
 
 ## SignalRGB canvas source and idle selection (Windows preview)
@@ -1079,18 +1263,306 @@ mapping engine. Mouse sessions keep the normal live/host/onboard lighting shadow
 and Yeti GX switches RGB settings without touching microphone audio fields.
 All USB writes stay on the device workers. LCD, key and audio paths continue.
 
-`deploy/signalrgb/GNexus.js` is a network add-on: four virtual controllers sample
+`deploy/signalrgb/GNexus.js` is a network add-on: five virtual controllers sample
 the SignalRGB canvas and stream bounded local color frames, never opening HID.
 Corresponding native USB devices must be disabled once in SignalRGB. G915
 positions/LED IDs are generated from the existing UI/Rust maps by
 `tools/build-signalrgb-layout.cjs`. G13 has one backlight, G502 has eight LED
 positions, Yeti has two numbered zones; discovered hardware capabilities filter
-writes. PRO X Wireless has no RGB endpoint. The add-on and physical streaming
-still require live SignalRGB validation on HAL; see `docs/SIGNALRGB.md`.
+writes. Naga V2 Pro uses zone IDs 4 (logo) and 5 (side panel). PRO X Wireless has
+no RGB endpoint. HAL validation results are recorded in `docs/SIGNALRGB.md`.
 
 Profile action DTO `{ lighting = "signalrgb" | "nexus" | "auto" }` dispatches
 without synthetic input on G13/G915 G keys or the ordinary-key remapper.
-`g13-studio.exe --lighting ...` takes an early exit through loopback TCP 19739,
+`"G Nexus.exe" --lighting ...` takes an early exit through loopback TCP 19739,
 using an explicit non-HTTP command prefix and bounded reads/timeouts, before
 starting any HID runtime. GUI settings expose source, timeout, participating
 devices, stream freshness and errors. `lighting.json` is included in backups.
+
+The main window's Lighting switch and the Windows Stream Deck action share the
+same in-memory hub. The Elgato SDK plug-in in `deploy/streamdeck` sends one
+`GNEXUS-LIGHTING/1 toggle` per key press. The hub chooses a manual mode under
+one lock. From Auto it switches away from the source supplying a fresh frame
+for any selected device. The read-only `status` command supplies the key's
+label and icon, including when another controller selects a mode. The plug-in
+polls once a second while a key is visible. The Windows installer carries the
+packaged action as a resource opened on request from Lighting settings.
+
+## Razer Naga V2 Pro lighting and PC controls
+
+`g13-daemon::razer` owns a dedicated joined `naga` thread and the HID
+handles for RZ01-0440 (`1532:00a7` wired, `1532:00a8` receiver). Wired takes
+priority when both transports are present. Discovery uses the mouse collection
+(interface 0, usage page 1, usage 2) and validates a firmware query; disconnect,
+sleep, and failed replies return to bounded discovery. Bluetooth is not included.
+
+Lighting uses class `0x0f`, volatile zone effects and brightness. Reports include
+the HID report-ID prefix and XOR checksum; responses
+must match transaction, class, command, length, checksum, and success status.
+The worker leaves normal pointer and keyboard input collections untouched. It snapshots zone effects/brightness before
+the first write and restores them on release or clean shutdown. Synapse process
+detection gates writes; native SignalRGB Razer controllers must also be disabled.
+
+The Naga page saves two colors, brightness and an enable flag in `razer.json`,
+included in configuration backups. New installs leave control disabled and
+bridge participation opt-in. Stream frames use IDs 4/5 and expire through the
+same hub as other devices; manual selection and activity restore saved lighting.
+Unchanged colors are deduplicated. User saves confirm effect/color readback
+before persisting. `naga_probe` reads firmware and lighting state without serials
+or configuration writes. See [RAZER_NAGA.md](RAZER_NAGA.md) for hardware status.
+
+`razer::config` adds a default-disabled `controls` object to the same file;
+legacy lighting settings migrate without changing colors or enabling controls.
+Profiles contain executable rules, DPI stages/default/shift, optional polling,
+button overrides and macros. Manual/automatic selection uses the shared foreground
+watcher. Missing button overrides preserve originals; null disables a button.
+The 2/6/12-button banks are planned separately. Unknown automatic plate detection
+requires a manual selection before control writes. Validation compiles every
+profile/plate and macro before acceptance; left click remains available.
+
+The Naga assignment editor uses a G13-style button map and one inspector for
+the selected control. With the mouse front facing left, the 12-button plate
+reads 3/6/9/12 across the top, 2/5/8/11 in the middle and 1/4/7/10 at the
+bottom. The map resolves each printed number to its plate's firmware ID
+before reading or editing the profile draft. Selecting a button, plate to
+edit, or the top/wheel view is local navigation. The inspector uses the
+shared action picker and the existing Save controls command. Primary click
+and scroll mode can be inspected and keep their original assignments.
+
+G915 G-keys, regular-key overrides and Naga buttons share a **Shortcuts** picker
+for named Windows editing and browser actions. It resolves letter shortcuts
+against the selected keyboard layout and stores the existing named-chord
+representation. The G915 engine and remapper play the chord, and the Naga uses
+its ordinary native keyboard binding.
+
+G915 bank-only switches keep the current G/M input session and its queued
+reports while applying changed lighting and updating the M indicator. The
+worker switches on a single newly pressed M bit, including when another M key
+is still held. It releases held outputs before switching assignments and keeps
+the physical G-key mask until release. Opening an assignment picker pins the
+edit draft through physical bank notifications and periodic status updates.
+
+`razer::controls` owns a recovery snapshot and remapping service. Ordinary keys
+with modifiers and mouse buttons use persistent live-table-1 firmware bindings.
+Complex actions allocate up to twelve F13–F24 triggers per active plate. The
+Windows remapper suppresses their legacy delivery and uses its existing `Player` for macros and
+reference-counted output ownership. An optional observer sends DPI/profile
+actions back to the sole HID owner. It also notifies the worker when recording
+or the emergency shortcut releases actions; temporary DPI shifts restore their
+base sensitivity. Recording retains trigger suppression. Existing G915 users
+of the remapper retain the original configure API and recording behavior.
+
+HAL's Side 1 capture confirmed F13 down/up (`VK 7c`, scan `64`) on the Naga USB
+boot collection while held shift still failed through legacy-hook routing.
+`platform/windows/naga_input` now receives reserved triggers through a dedicated
+Raw Input message window. It matches collection paths from HIDAPI metadata to
+the selected PID and physical container; comparison keeps the device/collection
+instance while ignoring differing HID/keyboard class GUID suffixes. It decodes
+only F13–F24 and coalesces repeated downs. The Naga worker drains these events,
+then feeds the existing remapper action thread through an explicit source mode;
+the legacy hook and Raw Input feed one Naga delivery gate. A separate
+gate preserves held-input blocking across configuration/recording changes and
+respects emergency pause. Reader failure releases host actions and reports an
+error. Profile transactions discard queued raw events. Session teardown joins
+the reader and removes its registration; no keyboard HID input handle is read.
+G915 sessions keep their existing hook-driven route. Regressions cover captured
+F13 decoding, device isolation, press/release forwarding and held-action safety.
+The Side 2 test later exposed a gap in relying on Raw Input while suppressing
+the same trigger in the legacy hook. Naga hook events now enter the shared gate
+before legacy suppression, and device-scoped Raw Input remains available when
+hook delivery is absent. `NagaDelivery` tracks source holds and recent edges,
+matches hook timestamps with `GetMessageTime`, and rejects stale/reordered
+duplicates. This permits a whole tap to arrive on one queue before its duplicate
+arrives on the other. A release from either route releases the action if its
+press route disappears. Configuration clears event history while preserving
+held-input blocking. Only the reserved F13–F24 pool uses this merge; those keys
+remain globally reserved. `last_input` publishes a mapped action/edge label for
+the GUI's Last button indicator and resets on profile application.
+Timestamp semantics follow [KBDLLHOOKSTRUCT](https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-kbdllhookstruct)
+and [GetMessageTime](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getmessagetime).
+On 2026-11-08, manual testing without desktop automation validated Side 2 up
+(400→800), Side 3 down (800→400), Side 4 cycling through all five stages and
+wrapping 6400→400, and Side 5 returning 400→6400. Read-only configuration
+inspection confirmed 6400 is the current saved default. The user reported the
+matching Last button release labels. Physical upper clamping also passes:
+Side 2 leaves 6400 unchanged. Five Side 3 taps produced 3200/1600/800/400/400,
+confirming lower clamping. All four DPI actions, cycle wraparound and both
+limits are now physically validated. The user then confirmed Side 5 restored
+6400 DPI with `Default DPI released`. Final reported sensitivity matches the
+saved 6400-DPI default; the DPI-button test and cleanup are complete.
+On HAL on 2026-11-07, the user confirmed wired Side 1 shift slows the pointer
+only while held and restores normal speed on release. Post-release readback
+stays at 1600 DPI; the physical 1600/400/1600 shift test passes.
+The follow-up native-cycle/shift test also passes: after the physical button
+selected 3200 DPI, Side 1 slowed the pointer only while held and restored the
+faster speed on release. Stable 3200-DPI readback confirms that shift restoration
+uses the current native-selected stage, independently of the 1600-DPI saved default.
+
+The DPI-action test then exposed a feature-transfer timeout while controls were
+paused. Protocol errors now include command class/ID and transfer phase. A
+bounded transport wrapper retries timeout/busy failures once, after 60 ms, only
+for read commands and volatile DPI/stage setters. Other writes are never resent
+by this wrapper, preserving the persistent-binding journal's uncertain-write
+handling. Windows error-code recognition stays in `platform`; retry policy stays
+with the protocol. Each sensitivity action verifies DPI readback and rolls back
+on failure. Regressions cover retry limits, excluded writes, permanent failures,
+stage clamp/wrap/default behavior and mismatched-readback rollback.
+`controls_pending` distinguishes file persistence from device application. The
+worker publishes pending with the old Active/DPI fields cleared before applying
+a saved control profile, and clears it only after the transaction finishes.
+The GUI displays Applying controls and blocks edits meanwhile; a browser check
+guards against presenting the old profile/DPI as a fresh hardware confirmation.
+
+Applying a profile captures all originals before writes, quiesces software
+actions, flushes firmware-held reports by cycling mode 03/00, restores omitted
+overrides, writes and reads back bindings/DPI, then arms the new software actions.
+Disable, Synapse detection, disconnect and shutdown release macros and attempt
+restoration. Failed writes roll back; incomplete snapshots survive handle
+rediscovery to prevent recapturing G Nexus's temporary mappings as originals.
+An emergency pause persists across focus changes and reconnect until explicit
+save/disable/re-enable. DPI/stage writes use storage zero; button writes use live
+store one. `razer::recovery` wraps button I/O with a serial-scoped write-ahead
+journal (`naga-button-recovery.json`). It syncs originals to disk before writes,
+skips unchanged persistent assignments, verifies restoration before clearing an
+entry, and recovers pending originals at startup/reconnect before applying any
+profile. Corrupt/unwritable recovery files block writes; other device identities
+are preserved. In-memory controllers transfer between transports only when the
+mouse identity matches. Recovery preserves DPI/stages across its mode reload.
+The worker remains the sole owner of HID handles and the journal. Polling uses
+the legacy command with original-value restoration. Onboard macro/profile uploads,
+Hypershift, scroll tuning, power settings and Bluetooth are not implemented.
+
+The GUI has independent lighting and controls drafts/revisions. Controls can be
+prepared offline. It reuses `MacroEditor` and the action picker; recording is
+cancelled on navigation, including a capture-start race. Unit tests use a fake
+transport/router for rollback, profile selection, shift release and recovery;
+`tools/naga_controls_smoke.cjs` checks the complete editor against `dev-mock`.
+On HAL on 2026-11-08, the user also validated recorded Side 6 macro playback in
+Notepad without desktop automation: once per tap, once while held, repeat only
+while held, and toggle start/stop on separate taps. Repeat/toggle used a final
+500-ms pause. Ctrl+Alt+Pause stopped active toggle playback immediately and a
+subsequent Side 6 tap stayed paused. Saving controls explicitly resumed playback.
+A recorded once-per-press Ctrl+A macro selected all text, and ordinary typing
+replaced it normally, confirming modifier release. After a clean exit and preview
+relaunch, the same macro/assignment worked without editing or saving settings.
+For interrupted modifier release, the saved repeat-while-held macro was verified
+as `down LeftShift`, `wait 5000`, `up LeftShift`. Holding Side 6, typing `x`,
+releasing Side 6 and immediately typing `x` again produced `Xx` within the wait,
+physically confirming cancellation releases Shift before the delayed up step.
+Simultaneous actions and profile/reconnect cancellation checks remain pending.
+Manual profile switching also passes: the user selected the duplicated
+Default copy profile at 1600 DPI and returned to Default at 6400 DPI, confirming
+the expected pointer-speed changes in both directions. Read-only saved settings
+confirmed both default stages and final manual selection of Default. The user
+subsequently confirmed automatic Notepad selection and unmatched File Explorer
+fallback while returning to G Nexus to inspect status. Follow-up saved settings
+show automatic mode enabled, `notepad.exe` on Default copy, Default as fallback,
+and Default copy's default sensitivity now 400 DPI (Default remains 6400).
+The automatic checks were reported as successful without exact DPI quotations.
+Profile-cycle buttons also pass: Side 7 (Next profile) selected Default copy at
+400 DPI, then another Side 7 wrapped to Default at 6400. Two Side 8 (Previous
+profile) taps produced Default copy at 400 and Default at 6400. The user quoted
+6400/400/6400 for the final three transitions. Both profiles' saved assignments
+match, and the action left automatic mode off with Default selected. Cancellation
+during profile changes remains unvalidated.
+Lighting, the documented DPI checks and these basic macro checks are physically
+validated; remaining PC controls await testing.
+
+HAL's first DPI trial showed that returning to normal device mode reloads the
+mouse's saved DPI (6400), after an earlier 800-DPI write had been acknowledged.
+Control transactions finish mode cycling before writing DPI/stages/polling,
+and verify bindings in that final mode. HAL's first held-shift setup exposed
+that store-zero assignments were erased by a mode reload; removing the reload
+allowed readback but did not produce a physical shift. The live binding table is
+store one (OpenRazer PR 2962). Bindings now use that persistent table with durable
+original recovery, and a post-binding mode cycle flushes reports left held by
+the previous assignment. Tests cover bindings surviving reload and restoration.
+DPI-only profiles skip mode changes entirely. A control
+generation counter invalidates the lighting cache after control transactions so
+the worker resends the current saved or bridge colors if firmware reset them.
+Regression tests simulate mode-triggered DPI/stage resets and cover restoration.
+
+The expanded Naga page is a bounded, scrollable flex child. The device/settings
+header stays visible while scrolling to button or macro controls. A UI regression
+uses wheel input to verify scrolling without moving the document/header.
+
+`naga_probe --raw-buttons <stop-file>` is a separate Windows diagnostic, using
+a hidden message-only window and Raw Input registration. It filters device
+metadata to Naga USB/receiver keyboard collections before reporting key events,
+ignores other keyboards, never suppresses/injects input, and sends no feature
+writes. It remains active until the explicit stop marker appears. Its native
+implementation lives in `platform/windows/naga_probe_input.rs` and is compiled
+only into the probe, not the application. `--descriptors` reads Naga report
+descriptors without reading keyboard/pointer input or writing settings.
+
+Native DPI-button changes on HAL leave feature getter `04/85` at the last
+software-written value. On Windows, `platform::naga_notifications` opens only
+interface-1 usage-page-1/usage-0 status collections matching the control handle's
+nonzero container ID and PID. The same Naga worker drains bounded, nonblocking
+input reads; report `05 02` supplies big-endian sensor X/Y DPI. Other reports and
+invalid/truncated values are ignored. Queued notifications are drained around
+control routing, and the latest sensor value updates the active DPI/stage.
+After the first sensor announcement, stale feature polling cannot replace it;
+explicit software saves still update sensitivity. Held shift uses that observed
+base and does not replace it with its own temporary-DPI announcement. Collection
+handles close with the session and discovery retries lost inputs. Other platforms
+retain feature polling. Regressions cover stale readback, native wraparound,
+shift restoration and malformed reports. Physical retesting is tracked in
+`docs/RAZER_NAGA.md`.
+
+### App-wide profiles
+
+The runtime owns a shared profile library and resolves the foreground executable
+on the G13 engine’s foreground poll, including when no devices are attached.
+Opening G Nexus keeps the last external application active. Manual selection,
+foreground rules, and the Naga next/previous actions use the same saved catalog.
+The GUI can manage the catalog even when the Naga is offline.
+
+On first use the library reads the existing Naga profiles and uses the saved
+G915 configuration, Naga lighting, and Yeti lighting as the starting settings
+for every game. Edits are saved atomically to `app-profiles.json`. Each game
+owns its three G915 banks and its lighting overrides. Duplicating a profile
+copies those settings. Existing G13 layouts, Logitech mouse software profiles
+and headset EQ presets can be linked in Manage profiles. Unlinked devices try
+matching names and application rules. The lighting bridge restores the current
+game’s saved colors when it hands control back. Device audio volume and mic mute
+are live controls.
+
+The library rejects a stale catalog revision or a device save for a different
+active game. Each HID worker applies the current selection on reconnect.
+Configuration backups include the library and can import the older device files.
+
+## Naga button routing during USB timeouts
+
+The Windows Raw Input listener sends the Naga's reserved button events directly
+to its action router. A blocked USB feature report therefore leaves keyboard
+and macro delivery running. Wired presence uses the enumerated HID path.
+The wireless receiver requires three consecutive failed health checks to
+declare its mouse unavailable. Lighting retries run independently of button
+restoration.
+
+After a button write times out, the journal queries the exact button to see
+whether the mouse accepted it. An unconfirmed control change pauses software
+actions and retains the original settings. The worker retries the selected
+profile with increasing delays, up to 30 seconds. Rejected assignments still
+require a correction, and an emergency pause requires explicit resumption.
+
+## PCsensor FS22 foot switch
+
+The single-pedal FS22 uses the PCsensor programmable HID interface on
+`3553:B001`. The `footswitch` worker owns this interface and addresses only
+slot 2, the physical pedal on the single-switch unit. Windows delivers its
+keyboard and mouse input normally. A save programs the native assignment and
+reads it back before updating the active app profile. Keys with modifiers,
+named shortcuts, mouse clicks, wheel steps and sequences of up to 38 keyboard
+keys are supported. Sequences use the pedal’s own timing.
+
+Each app profile may override the pedal or use its original assignment.
+`fs22-recovery.json` records the original and pending write locally before
+changing the hardware. Switching to an unassigned profile or quitting from
+the tray restores the original. Reconnecting reconciles interrupted writes.
+Configuration backups include pedal assignments. Hardware recovery stays on
+the computer that captured it.
+
+The protocol follows the [PCsensor footswitch implementation](https://github.com/rgerganov/footswitch)
+and the [slot programming documentation](https://github.com/daikw/sanwa-keys/blob/main/docs/protocol.md).

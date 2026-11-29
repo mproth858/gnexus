@@ -47,7 +47,8 @@ fn wanted(dev: &Device) -> bool {
     if id.vendor() == LOGITECH && id.product() == G13 {
         return false;
     }
-    dev.supported_keys().is_some_and(|k| k.contains(EvKey::KEY_A) || k.contains(EvKey::BTN_LEFT))
+    dev.supported_keys()
+        .is_some_and(|k| k.contains(EvKey::KEY_A) || k.contains(EvKey::BTN_LEFT))
 }
 
 /// What one evdev event means for a macro (`None`: nothing, e.g. auto-repeat, motion).
@@ -55,9 +56,13 @@ fn recorded(e: &EventSummary) -> Option<Recorded> {
     match *e {
         EventSummary::Key(_, k, v @ (0 | 1)) => {
             let down = v == 1;
-            button_of(k.0).map(|b| Recorded::Mouse(b, down)).or_else(|| key_of(k.0).map(|k| Recorded::Key(k, down)))
+            button_of(k.0)
+                .map(|b| Recorded::Mouse(b, down))
+                .or_else(|| key_of(k.0).map(|k| Recorded::Key(k, down)))
         }
-        EventSummary::RelativeAxis(_, RelativeAxisCode::REL_WHEEL, n) if n != 0 => Some(Recorded::Wheel(n)),
+        EventSummary::RelativeAxis(_, RelativeAxisCode::REL_WHEEL, n) if n != 0 => {
+            Some(Recorded::Wheel(n))
+        }
         _ => None,
     }
 }
@@ -74,14 +79,23 @@ pub fn start() -> PlatformResult<Box<dyn InputRecorder>> {
     for (path, dev) in evdev::enumerate() {
         opened += 1;
         if wanted(&dev) && dev.set_nonblocking(true).is_ok() {
-            log::debug!("recording from {} ({})", path.display(), dev.name().unwrap_or("?"));
+            log::debug!(
+                "recording from {} ({})",
+                path.display(),
+                dev.name().unwrap_or("?")
+            );
             devices.push(dev);
         }
     }
     if devices.is_empty() {
         // only joysticks (uaccess by default) or nothing at all could be opened
         let no_access = std::fs::read_dir("/dev/input")
-            .map(|d| d.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("event")).count() > opened)
+            .map(|d| {
+                d.flatten()
+                    .filter(|e| e.file_name().to_string_lossy().starts_with("event"))
+                    .count()
+                    > opened
+            })
             .unwrap_or(true);
         let hint = if no_access {
             "No access to /dev/input: install deploy/linux/71-gnexus-record.rules"
@@ -99,7 +113,9 @@ pub fn start() -> PlatformResult<Box<dyn InputRecorder>> {
             let mut events = Vec::new();
             while !flag.load(Ordering::Relaxed) {
                 for dev in &mut devices {
-                    let Ok(batch) = dev.fetch_events() else { continue };
+                    let Ok(batch) = dev.fetch_events() else {
+                        continue;
+                    };
                     for e in batch {
                         if let Some(r) = recorded(&e.destructure())
                             && events.len() < MAX_EVENTS
@@ -116,13 +132,19 @@ pub fn start() -> PlatformResult<Box<dyn InputRecorder>> {
             events
         })
         .map_err(|e| PlatformError::Os(e.to_string()))?;
-    Ok(Box::new(EvdevRecorder { stop, thread: Some(thread) }))
+    Ok(Box::new(EvdevRecorder {
+        stop,
+        thread: Some(thread),
+    }))
 }
 
 impl InputRecorder for EvdevRecorder {
     fn stop(mut self: Box<Self>) -> Vec<(Duration, Recorded)> {
         self.stop.store(true, Ordering::Relaxed);
-        self.thread.take().and_then(|t| t.join().ok()).unwrap_or_default()
+        self.thread
+            .take()
+            .and_then(|t| t.join().ok())
+            .unwrap_or_default()
     }
 }
 
@@ -137,12 +159,32 @@ mod tests {
 
     #[test]
     fn evdev_events_become_macro_input() {
-        assert_eq!(ev(EventType::KEY, 17, 1), Some(Recorded::Key(KeyCode::W, true)), "physical W");
-        assert_eq!(ev(EventType::KEY, 17, 0), Some(Recorded::Key(KeyCode::W, false)));
+        assert_eq!(
+            ev(EventType::KEY, 17, 1),
+            Some(Recorded::Key(KeyCode::W, true)),
+            "physical W"
+        );
+        assert_eq!(
+            ev(EventType::KEY, 17, 0),
+            Some(Recorded::Key(KeyCode::W, false))
+        );
         assert_eq!(ev(EventType::KEY, 17, 2), None, "auto-repeat");
-        assert_eq!(ev(EventType::KEY, 0x110, 1), Some(Recorded::Mouse(MouseButton::Left, true)));
-        assert_eq!(ev(EventType::KEY, 0x113, 0), Some(Recorded::Mouse(MouseButton::Back, false)));
-        assert_eq!(ev(EventType::RELATIVE, RelativeAxisCode::REL_WHEEL.0, -1), Some(Recorded::Wheel(-1)));
-        assert_eq!(ev(EventType::RELATIVE, RelativeAxisCode::REL_X.0, 5), None, "motion");
+        assert_eq!(
+            ev(EventType::KEY, 0x110, 1),
+            Some(Recorded::Mouse(MouseButton::Left, true))
+        );
+        assert_eq!(
+            ev(EventType::KEY, 0x113, 0),
+            Some(Recorded::Mouse(MouseButton::Back, false))
+        );
+        assert_eq!(
+            ev(EventType::RELATIVE, RelativeAxisCode::REL_WHEEL.0, -1),
+            Some(Recorded::Wheel(-1))
+        );
+        assert_eq!(
+            ev(EventType::RELATIVE, RelativeAxisCode::REL_X.0, 5),
+            None,
+            "motion"
+        );
     }
 }

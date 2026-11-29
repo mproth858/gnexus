@@ -10,7 +10,12 @@
 
 /** Show the G13 ("g13"), the mouse ("mouse") or the headset ("headset"). */
 function showDevice(dev) {
+  if (dev && !deviceAvailability()[dev]) return;
+  if (dev !== "mouse") Mouse.macroEd?.abort();
+  if (dev !== "razer") Razer.macroEd?.abort();
   if (dev !== "keyboard") Keyboard.editor?.abort();
+  document.body.classList.toggle("pedal-mode", dev === "pedal");
+  document.body.classList.toggle("razer-mode", dev === "razer");
   document.body.classList.toggle("microphone-mode", dev === "microphone");
   document.body.classList.toggle("keyboard-mode", dev === "keyboard");
   document.body.classList.toggle("mouse-mode", dev === "mouse");
@@ -20,7 +25,35 @@ function showDevice(dev) {
   if (dev === "headset") Headset.render();
   if (dev === "keyboard") Keyboard.render();
   if (dev === "microphone") Microphone.render();
+  if (dev === "pedal") FootSwitch.render();
+  if (dev === "razer") { Razer.render(); Razer.macroEd?.render(); }
   if (typeof OVERLAY !== "undefined" && OVERLAY) renderOverlayHead();
+}
+
+function deviceAvailability() {
+  return {g13:!!S.connected,mouse:!!Mouse.status?.connected,headset:!!Headset.status?.connected,
+    microphone:!!Microphone.status?.connected,razer:!!Razer.status?.connected,keyboard:!!Keyboard.status?.connected,pedal:!!FootSwitch.status?.connected};
+}
+
+let deviceAvailabilitySignature = "";
+function refreshDeviceVisibility() {
+  if(!S.devicesReady)return;
+  const available=deviceAvailability(),signature=Object.values(available).map(Number).join("");
+  if(signature===deviceAvailabilitySignature)return;
+  deviceAvailabilitySignature=signature;
+  $$(".dev-tabs button[data-dev]").forEach(tab=>tab.classList.toggle("off",!available[tab.dataset.dev]));
+  const tabs=$$("#dev-tabs button[data-dev]"),current=tabs.find(tab=>tab.classList.contains("on"))?.dataset.dev;
+  const selected=available[current]?current:tabs.find(tab=>available[tab.dataset.dev])?.dataset.dev;
+  document.body.classList.toggle("no-devices",!selected);
+  $("#status-chip").parentElement.classList.toggle("hidden",!available.g13);
+  for(const dev of ["g13","mouse","headset"]){
+    const tab=$(`#set-tabs [data-tab='${dev}']`);
+    tab.classList.toggle("hidden",!available[dev]);
+    if(!available[dev] && tab.classList.contains("on"))$("#set-tabs [data-tab='general']").click();
+  }
+  $$(".dev-tabs").forEach(nav=>nav.classList.toggle("hidden",!selected));
+  if(current!==selected)showDevice(selected);
+  document.dispatchEvent(new Event("devices-changed"));
 }
 
 // equalizer presets (10 bands: 32 Hz … 16 kHz)
@@ -150,8 +183,9 @@ const Headset = {
         toast(t("Profil d'égaliseur importé : « {name} »", { name: p.name || t("sans nom") }));
       } catch (e) { toast(t("Import impossible : {e}", { e }), true); }
     }));
-    invoke("get_headset").then((st) => { if (st) this.update(st); }).catch(() => {});
+    const initialStatus = invoke("get_headset").then((st) => { if (st) this.update(st); }).catch(() => {});
     this.renderTab();
+    return initialStatus;
   },
 
   fmtDb(v) {
@@ -262,6 +296,7 @@ const Headset = {
       tab.title = !st?.present ? t("Casque non détecté") : !st.connected ? t("Casque éteint")
         : `${st.name} · ${st.battery ?? "?"} %${st.charging ? " · " + t("en charge") : ""}`;
     }
+    refreshDeviceVisibility();
   },
 
   render() {

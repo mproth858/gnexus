@@ -77,9 +77,13 @@ fn writable(p: &Path) -> bool {
 /// USB device it hangs from, as the udev rules do (`ATTRS`).
 fn blocked_devices() -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    let Ok(dir) = std::fs::read_dir("/sys/class/hidraw") else { return out };
+    let Ok(dir) = std::fs::read_dir("/sys/class/hidraw") else {
+        return out;
+    };
     for entry in dir.flatten() {
-        let Some(name) = usb_product(&entry.path().join("device")) else { continue };
+        let Some(name) = usb_product(&entry.path().join("device")) else {
+            continue;
+        };
         let node = Path::new("/dev").join(entry.file_name());
         if !writable(&node) && !out.iter().any(|n| n == name) {
             out.push(name.to_string());
@@ -92,8 +96,13 @@ fn blocked_devices() -> Vec<String> {
 fn usb_product(dev: &Path) -> Option<&'static str> {
     let mut p: PathBuf = std::fs::canonicalize(dev).ok()?;
     loop {
-        if let (Some(v), Some(id)) = (read_hex(&p.join("idVendor")), read_hex(&p.join("idProduct"))) {
-            return (v == LOGITECH).then(|| DEVICES.iter().find(|(pid, _)| *pid == id).map(|(_, n)| *n)).flatten();
+        if let (Some(v), Some(id)) = (
+            read_hex(&p.join("idVendor")),
+            read_hex(&p.join("idProduct")),
+        ) {
+            return (v == LOGITECH)
+                .then(|| DEVICES.iter().find(|(pid, _)| *pid == id).map(|(_, n)| *n))
+                .flatten();
         }
         if !p.pop() || p.as_os_str().len() <= "/sys".len() {
             return None;
@@ -106,7 +115,13 @@ fn read_hex(p: &Path) -> Option<u16> {
 }
 
 fn rule_installed(name: &str) -> bool {
-    ["/etc/udev/rules.d", "/usr/lib/udev/rules.d", "/lib/udev/rules.d"].iter().any(|d| Path::new(d).join(name).exists())
+    [
+        "/etc/udev/rules.d",
+        "/usr/lib/udev/rules.d",
+        "/lib/udev/rules.d",
+    ]
+    .iter()
+    .any(|d| Path::new(d).join(name).exists())
 }
 
 fn record_allowed() -> bool {
@@ -118,7 +133,11 @@ fn record_allowed() -> bool {
     let gid = std::fs::read_to_string("/etc/group")
         .unwrap_or_default()
         .lines()
-        .find_map(|l| l.strip_prefix("input:").and_then(|r| r.split(':').nth(1)).map(str::to_string));
+        .find_map(|l| {
+            l.strip_prefix("input:")
+                .and_then(|r| r.split(':').nth(1))
+                .map(str::to_string)
+        });
     match gid {
         Some(gid) => groups
             .lines()
@@ -150,17 +169,41 @@ udevadm settle --timeout=10 || true
 /// asked once by polkit (`pkexec`). `record`: also allow macro recording (RECORD).
 pub fn install(record: bool) -> Result<InstallResult, String> {
     if in_container() {
-        return Err("G Nexus is running in a container: the rules would not reach the host system".into());
+        return Err(
+            "G Nexus is running in a container: the rules would not reach the host system".into(),
+        );
     }
     let before = status();
     let out = Command::new("pkexec")
-        .args(["/bin/sh", "-c", SCRIPT, "gnexus-setup", UACCESS_RULES, UINPUT_CONF])
+        .args([
+            "/bin/sh",
+            "-c",
+            SCRIPT,
+            "gnexus-setup",
+            UACCESS_RULES,
+            UINPUT_CONF,
+        ])
         .arg(if record { RECORD_RULES } else { "" })
         .env_clear()
         .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
-        .envs(std::env::vars().filter(|(k, _)| matches!(k.as_str(), "DISPLAY" | "WAYLAND_DISPLAY" | "XAUTHORITY" | "XDG_RUNTIME_DIR" | "DBUS_SESSION_BUS_ADDRESS" | "LANG" | "LC_ALL")))
+        .envs(std::env::vars().filter(|(k, _)| {
+            matches!(
+                k.as_str(),
+                "DISPLAY"
+                    | "WAYLAND_DISPLAY"
+                    | "XAUTHORITY"
+                    | "XDG_RUNTIME_DIR"
+                    | "DBUS_SESSION_BUS_ADDRESS"
+                    | "LANG"
+                    | "LC_ALL"
+            )
+        }))
         .output()
-        .map_err(|e| format!("pkexec was not found ({e}): install the rules manually (deploy/linux/README.md)"))?;
+        .map_err(|e| {
+            format!(
+                "pkexec was not found ({e}): install the rules manually (deploy/linux/README.md)"
+            )
+        })?;
     match out.status.code() {
         Some(0) => {}
         // dialog closed, or wrong password three times
@@ -177,7 +220,9 @@ pub fn install(record: bool) -> Result<InstallResult, String> {
         }
         std::thread::sleep(std::time::Duration::from_millis(150));
     }
-    Ok(InstallResult { restart: !before.uinput })
+    Ok(InstallResult {
+        restart: !before.uinput,
+    })
 }
 
 #[cfg(test)]
@@ -187,7 +232,10 @@ mod tests {
     #[test]
     fn embedded_rules_cover_every_device() {
         for (pid, _) in DEVICES {
-            assert!(UACCESS_RULES.contains(&format!("{pid:04x}")), "{pid:04x} missing from 70-gnexus-uaccess.rules");
+            assert!(
+                UACCESS_RULES.contains(&format!("{pid:04x}")),
+                "{pid:04x} missing from 70-gnexus-uaccess.rules"
+            );
         }
         assert!(UACCESS_RULES.contains("uinput"));
         assert!(UINPUT_CONF.lines().any(|l| l.trim() == "uinput"));

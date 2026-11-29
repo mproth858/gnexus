@@ -72,7 +72,9 @@ fn process_name(pid: i64) -> Option<String> {
     {
         return Some(name.to_string_lossy().into_owned());
     }
-    std::fs::read_to_string(format!("{proc}/comm")).ok().map(|s| s.trim().to_string())
+    std::fs::read_to_string(format!("{proc}/comm"))
+        .ok()
+        .map(|s| s.trim().to_string())
 }
 
 fn app_of(w: &KWindow) -> ForegroundApp {
@@ -187,16 +189,31 @@ struct Tracker {
 fn start_kwin() -> Result<Tracker, String> {
     let state = Arc::new(Mutex::new(None));
     let conn = zbus::blocking::connection::Builder::session()
-        .and_then(|b| b.serve_at(OBJECT, FocusObject { state: state.clone() }))
+        .and_then(|b| {
+            b.serve_at(
+                OBJECT,
+                FocusObject {
+                    state: state.clone(),
+                },
+            )
+        })
         .and_then(|b| b.build())
         .map_err(|e| format!("D-Bus : {e}"))?;
-    let me = conn.unique_name().ok_or("D-Bus: no unique name")?.to_string();
+    let me = conn
+        .unique_name()
+        .ok_or("D-Bus: no unique name")?
+        .to_string();
     let dir = std::env::var_os("XDG_RUNTIME_DIR").map_or_else(std::env::temp_dir, Into::into);
     let path = dir.join(format!("{PLUGIN}.js"));
     std::fs::write(&path, kwin_script(&me)).map_err(|e| format!("{} : {e}", path.display()))?;
 
-    let scripting = zbus::blocking::Proxy::new(&conn, "org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting")
-        .map_err(|e| format!("KWin : {e}"))?;
+    let scripting = zbus::blocking::Proxy::new(
+        &conn,
+        "org.kde.KWin",
+        "/Scripting",
+        "org.kde.kwin.Scripting",
+    )
+    .map_err(|e| format!("KWin : {e}"))?;
     // a script left by an earlier run (crash): replace it
     let _: Result<bool, _> = scripting.call("unloadScript", &(PLUGIN,));
     let id: i32 = scripting
@@ -205,11 +222,22 @@ fn start_kwin() -> Result<Tracker, String> {
     if id < 0 {
         return Err("KWin rejected the script".into());
     }
-    let script = zbus::blocking::Proxy::new(&conn, "org.kde.KWin", format!("/Scripting/Script{id}"), "org.kde.kwin.Script")
-        .map_err(|e| format!("KWin : {e}"))?;
-    script.call::<_, _, ()>("run", &()).map_err(|e| format!("KWin run : {e}"))?;
+    let script = zbus::blocking::Proxy::new(
+        &conn,
+        "org.kde.KWin",
+        format!("/Scripting/Script{id}"),
+        "org.kde.kwin.Script",
+    )
+    .map_err(|e| format!("KWin : {e}"))?;
+    script
+        .call::<_, _, ()>("run", &())
+        .map_err(|e| format!("KWin run : {e}"))?;
     log::info!("foreground: KWin script loaded (id {id})");
-    Ok(Tracker { state, conn, script: path })
+    Ok(Tracker {
+        state,
+        conn,
+        script: path,
+    })
 }
 
 static TRACKER: OnceLock<Result<Tracker, String>> = OnceLock::new();
@@ -220,7 +248,12 @@ pub fn shutdown() {
     if let Some(Ok(t)) = TRACKER.get()
         && !DONE.swap(true, std::sync::atomic::Ordering::Relaxed)
     {
-        if let Ok(p) = zbus::blocking::Proxy::new(&t.conn, "org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting") {
+        if let Ok(p) = zbus::blocking::Proxy::new(
+            &t.conn,
+            "org.kde.KWin",
+            "/Scripting",
+            "org.kde.kwin.Scripting",
+        ) {
             let _: Result<bool, _> = p.call("unloadScript", &(PLUGIN,));
         }
         let _ = std::fs::remove_file(&t.script);
@@ -241,8 +274,12 @@ fn tracker(backend: Backend) -> &'static Result<Tracker, String> {
 fn snapshot(backend: Backend) -> PlatformResult<Option<Snapshot>> {
     match (tracker(backend), backend) {
         (Ok(t), _) => Ok(t.state.lock().unwrap_or_else(|e| e.into_inner()).clone()),
-        (Err(_), Backend::Unknown) => Err(PlatformError::Unsupported("foreground detection outside KDE Plasma")),
-        (Err(_), Backend::KWin) => Err(PlatformError::Unsupported("foreground detection (KWin script failed)")),
+        (Err(_), Backend::Unknown) => Err(PlatformError::Unsupported(
+            "foreground detection outside KDE Plasma",
+        )),
+        (Err(_), Backend::KWin) => Err(PlatformError::Unsupported(
+            "foreground detection (KWin script failed)",
+        )),
     }
 }
 
@@ -254,11 +291,17 @@ pub fn ensure_started() {
 
 /// Windows shown in the task bar (with a title, as on Windows), one per executable.
 pub fn running_apps() -> Vec<ForegroundApp> {
-    let Ok(Some(s)) = snapshot(detect_backend()) else { return Vec::new() };
+    let Ok(Some(s)) = snapshot(detect_backend()) else {
+        return Vec::new();
+    };
     let mut apps: Vec<ForegroundApp> = Vec::new();
     for w in s.windows.iter().filter(|w| !w.title.trim().is_empty()) {
         let app = app_of(w);
-        if !app.process_name.is_empty() && !apps.iter().any(|a| a.process_name.eq_ignore_ascii_case(&app.process_name)) {
+        if !app.process_name.is_empty()
+            && !apps
+                .iter()
+                .any(|a| a.process_name.eq_ignore_ascii_case(&app.process_name))
+        {
             apps.push(app);
         }
     }
@@ -266,8 +309,14 @@ pub fn running_apps() -> Vec<ForegroundApp> {
 }
 
 fn detect_backend() -> Backend {
-    let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default().to_ascii_uppercase();
-    if desktop.split(':').any(|d| d == "KDE") { Backend::KWin } else { Backend::Unknown }
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP")
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    if desktop.split(':').any(|d| d == "KDE") {
+        Backend::KWin
+    } else {
+        Backend::Unknown
+    }
 }
 
 pub struct LinuxForegroundWatcher {
@@ -289,7 +338,9 @@ impl LinuxForegroundWatcher {
 
 impl ForegroundWatcher for LinuxForegroundWatcher {
     fn current(&mut self) -> PlatformResult<Option<ForegroundApp>> {
-        Ok(snapshot(self.backend)?.and_then(|s| s.active).map(|w| app_of(&w)))
+        Ok(snapshot(self.backend)?
+            .and_then(|s| s.active)
+            .map(|w| app_of(&w)))
     }
 }
 
@@ -312,7 +363,10 @@ mod tests {
     #[test]
     fn script_recognises_the_overlay_title() {
         let js = kwin_script(":1.42");
-        assert!(js.contains(r"const m = /^G Nexus — overlay \[(\w+)\]$/.exec(String(w.caption));"), "{js}");
+        assert!(
+            js.contains(r"const m = /^G Nexus — overlay \[(\w+)\]$/.exec(String(w.caption));"),
+            "{js}"
+        );
         assert!(js.contains(&format!("if (w.pid !== {}) return;", std::process::id())));
         assert!(js.contains(r#"callDBus(":1.42", "/org/g13/studio/Focus""#));
         assert_eq!(overlay_title("right"), "G Nexus — overlay [right]");

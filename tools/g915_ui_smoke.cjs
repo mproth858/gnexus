@@ -27,6 +27,26 @@ const { chromium } = require('playwright');
     assert.equal(await page.locator('#kb-save').isDisabled(), true);
     assert.equal(await page.evaluate(() => Keyboard.status.settings.profile.banks.M1.G1), 'A');
     assert.ok(await page.evaluate(() => Keyboard.status.settings.profile.macros['macro-1']));
+    await page.locator('#kb-keys [data-key="G4"]').click();
+    await page.locator('#picker-tabs [data-tab="shortcuts"]').click();
+    // A status refresh while the picker is open must not replace its draft.
+    await page.evaluate(()=>Keyboard.update(structuredClone(Keyboard.status)));
+    const shortcuts=page.locator('#picker-body [data-shortcut]');
+    for(const name of ['Copy','Paste','Cut','Undo','Redo','Delete','Select all','Back','Forward']){
+      assert.equal(await shortcuts.locator('span').filter({hasText:new RegExp('^'+name+'$')}).count(),1);
+    }
+    await shortcuts.filter({hasText:'Forward'}).click();
+    await page.locator('#kb-save').click();
+    await page.waitForFunction(()=>!Keyboard.saving);
+    assert.deepEqual(await page.evaluate(()=>Keyboard.status.settings.profile.banks.M1.G4),{command:'Forward',keys:'LeftAlt+Right'});
+    assert.deepEqual(await page.evaluate(()=>{
+      applyLayout('azerty','en');
+      const azerty=shortcutAction(['Undo','LeftCtrl+Z']);
+      applyLayout('qwertz','en');
+      const qwertz=shortcutAction(['Redo','LeftCtrl+Y']);
+      applyLayout('us','en');
+      return [azerty.keys,qwertz.keys];
+    }),['LeftCtrl+W','LeftCtrl+Z']);
     await page.locator('#kb-regular summary').click();
     // Physical geometry matters: G-column, separate navigation, media, and
     // double-height/wide numpad keys must survive both renderers and resizing.
@@ -57,9 +77,9 @@ const { chromium } = require('playwright');
     assert.equal(await page.evaluate(() => Keyboard.draft.profile.banks.M1.G2), 'B');
     assert.equal(await page.evaluate(() => Keyboard.draft.regular_keys.G2), undefined);
     await page.locator('#kb-regular-layout [data-regular="VolumeMute"]').click();
-    await page.locator('#picker-tabs [data-tab="basic"]').click();
-    await page.locator('#picker [data-code="F7"]').click();
-    assert.equal(await page.evaluate(() => Keyboard.draft.regular_keys.VolumeMute), 'F7');
+    await page.locator('#picker-tabs [data-tab="shortcuts"]').click();
+    await shortcuts.filter({hasText:'Paste'}).click();
+    assert.deepEqual(await page.evaluate(() => Keyboard.draft.regular_keys.VolumeMute), {command:'Paste',keys:'LeftCtrl+V'});
     await page.locator('#kb-regular-list [data-restore="VolumeMute"]').click();
     await page.locator('#kb-regular-enabled').check();
     await page.locator('#kb-regular-layout [data-regular="F6"]').click();

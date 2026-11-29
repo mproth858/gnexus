@@ -35,7 +35,8 @@ pub struct UinputInjector {
 }
 
 fn os(what: &str, e: io::Error) -> PlatformError {
-    let hint = if e.kind() == io::ErrorKind::PermissionDenied || e.kind() == io::ErrorKind::NotFound {
+    let hint = if e.kind() == io::ErrorKind::PermissionDenied || e.kind() == io::ErrorKind::NotFound
+    {
         " (access to /dev/uinput: install deploy/linux/70-gnexus-uaccess.rules and uinput.conf)"
     } else {
         ""
@@ -79,13 +80,18 @@ impl UinputInjector {
             .and_then(|b| b.build())
             .map_err(|e| os("Virtual mouse", e))?;
 
-        Ok(Self { keyboard: Mutex::new(keyboard), mouse: Mutex::new(mouse), pad: LinuxPad::default() })
+        Ok(Self {
+            keyboard: Mutex::new(keyboard),
+            mouse: Mutex::new(mouse),
+            pad: LinuxPad::default(),
+        })
     }
 }
 
 fn emit(dev: &Mutex<VirtualDevice>, events: &[InputEvent]) -> PlatformResult {
     let mut dev = dev.lock().unwrap_or_else(|e| e.into_inner());
-    dev.emit(events).map_err(|e| PlatformError::Os(format!("uinput : {e}")))
+    dev.emit(events)
+        .map_err(|e| PlatformError::Os(format!("uinput : {e}")))
 }
 
 fn key_event(code: u16, down: bool) -> InputEvent {
@@ -111,11 +117,23 @@ impl InputInjector for UinputInjector {
         }
         // Both resolutions, as real wheels do: libinput reads the high-resolution one.
         let (low, high) = if horizontal {
-            (RelativeAxisCode::REL_HWHEEL, RelativeAxisCode::REL_HWHEEL_HI_RES)
+            (
+                RelativeAxisCode::REL_HWHEEL,
+                RelativeAxisCode::REL_HWHEEL_HI_RES,
+            )
         } else {
-            (RelativeAxisCode::REL_WHEEL, RelativeAxisCode::REL_WHEEL_HI_RES)
+            (
+                RelativeAxisCode::REL_WHEEL,
+                RelativeAxisCode::REL_WHEEL_HI_RES,
+            )
         };
-        emit(&self.mouse, &[rel(low, delta), rel(high, delta.saturating_mul(HI_RES_NOTCH))])
+        emit(
+            &self.mouse,
+            &[
+                rel(low, delta),
+                rel(high, delta.saturating_mul(HI_RES_NOTCH)),
+            ],
+        )
     }
 
     fn mouse_move(&self, dx: i32, dy: i32) -> PlatformResult {

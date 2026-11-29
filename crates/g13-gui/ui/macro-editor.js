@@ -226,11 +226,16 @@ class MacroEditor {
   /** RECORD / STOP. The click on STOP itself is left out of the macro. */
   async toggleRecord() {
     if (this.recordBusy) return;
+    const epoch=this.recordEpoch || 0;
     this.recordBusy = true;
     this.o.recordingChanged?.();
     if (!this.recording) {
       try {
         await invoke("record_start");
+        if (epoch!==(this.recordEpoch || 0)) {
+          await invoke("record_stop", {delays:false});
+          this.recordBusy=false;this.o.recordingChanged?.();this.render();return;
+        }
         this.recordTarget = this.macros[this.sel];
         this.recording = true;
         this.captureCount = 0;
@@ -260,7 +265,8 @@ class MacroEditor {
       const nativeSteps = await invoke("record_stop", { delays: !!MacroEditor.delays });
       const steps = localSteps.length && !nativeSteps.some((step) => /^(down|up) /.test(step)) ? localSteps : nativeSteps;
       const m = this.recordTarget;
-      if (m && steps.length) {
+      if (epoch!==(this.recordEpoch || 0)) { /* Discard a capture cancelled during stop. */ }
+      else if (m && steps.length) {
         m.steps = steps;
         this.changed(t("{n} étapes enregistrées", { n: steps.length }));
       } else if (!steps.length) toast(t("Rien n'a été enregistré"));
@@ -278,7 +284,8 @@ class MacroEditor {
 
   /** Leaving the editor while recording: stop and drop the capture. */
   abort() {
-    if (!this.recording) return;
+    this.recordEpoch=(this.recordEpoch || 0)+1;
+    if (!this.recording && !this.recordBusy) return;
     this.recording = false;
     clearInterval(this.captureTimer);
     this.localCapture?.stop(false);

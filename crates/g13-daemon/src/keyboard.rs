@@ -94,6 +94,7 @@ impl KeyboardSettings {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Default)]
 pub struct KeyboardStatus {
+    pub app_profile: String,
     pub connected: bool,
     pub name: String,
     pub transport: String,
@@ -114,7 +115,10 @@ pub struct KeyboardStatus {
     pub color_keys: Vec<String>,
 }
 
-pub enum KeyboardCommand { Apply(Box<KeyboardSettings>), SwitchBank(String), PauseRegular }
+pub enum KeyboardCommand { Apply(String, Box<KeyboardSettings>), SwitchBank(String, String), PauseRegular }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Activation { Configure, SwitchBank }
 
 struct Keyboard {
     link: Link,
@@ -128,6 +132,7 @@ struct Keyboard {
     original_mode: Option<u8>,
     claimed: bool,
     diverted: bool,
+    m_held: u8,
     per_key: Option<u8>,
     leds: Vec<u8>,
     wireless: Option<u8>,
@@ -137,7 +142,7 @@ fn find(api: &HidApi) -> Option<Keyboard> {
     for info in api.device_list().filter(|d| d.vendor_id() == 0x046D && d.usage_page() == 0xFF00 && d.usage() == 2) {
         let Ok(mut dev) = info.open_device(api) else { continue };
         for index in [DIRECT, 1, 2, 3, 4, 5, 6] {
-            let mut link = Link { dev, index, timeout: Duration::from_millis(120),
+            let mut link = Link { dev, long_report: None, index, timeout: Duration::from_millis(120),
                 sw_id: 0x0C, events: Default::default() };
             if link.call(0, 1, &[0, 0, 0x5A]).is_ok_and(|d| d[0] >= 2 && d[2] == 0x5A) {
                 link.timeout = Duration::from_millis(400);
@@ -158,7 +163,7 @@ fn find(api: &HidApi) -> Option<Keyboard> {
                         product_id: info.product_id(), gkeys_supported: gkeys.is_some(), lighting_supported: rgb.is_some(),
                         brightness_supported: brightness.is_some(), regular_supported: cfg!(windows), bank: "M1".into(),
                         per_key_supported: rgb.is_some() && per_key.is_some() && !leds.is_empty(), color_keys, ..Default::default() },
-                        gkeys, mkeys, rgb, brightness, battery, onboard, original_mode: None, claimed: false, diverted: false, per_key, leds, wireless });
+                        gkeys, mkeys, rgb, brightness, battery, onboard, original_mode: None, claimed: false, diverted: false, m_held: 0, per_key, leds, wireless });
                 }
             }
             dev = link.dev;
@@ -169,6 +174,8 @@ fn find(api: &HidApi) -> Option<Keyboard> {
 
 impl Keyboard {
     fn release(&mut self) {
+        self.m_held = 0;
+        self.status.held = 0;
         if self.diverted {
             if let Some(i) = self.gkeys { let _ = self.link.call(i, 2, &[0]); }
             self.diverted = false;
@@ -182,7 +189,15 @@ impl Keyboard {
         }
     }
 
-    fn apply(&mut self, settings: &KeyboardSettings) -> Result<(), String> {
+    fn set_bank_indicator(&self, bank: &str) -> Result<(), String> {
+        if let Some(mkeys) = self.mkeys {
+            let bit = banks::NAMES.iter().position(|b| *b == bank).ok_or("Unknown G915 profile")?;
+            self.link.call(mkeys, 1, &[1 << bit])?;
+        }
+        Ok(())
+    }
+
+    fn apply(&mut self, settings: &KeyboardSettings, activation: Activation) -> Result<(), String> {
         settings.validate()?;
         if (settings.controls_banks() || settings.brightness.is_some())
             && crate::mouse::worker::GhubWatch::new().running() {
@@ -195,6 +210,16 @@ impl Keyboard {
             return Err("Per-key lighting is unavailable on this connection".into());
         }
         // Validate every requested LED before taking control or changing any lights.
+        if activation == Activation::SwitchBank && self.diverted {
+            // Keep the keyboard reporting G/M transitions throughout the switch.
+            // Link queues input in order during HID++ calls, including a lighting frame.
+            let previous = self.status.settings.for_bank(&self.status.bank);
+            if previous.color != settings.color || previous.brightness != settings.brightness
+                || previous.per_key_enabled != settings.per_key_enabled || previous.key_colors != settings.key_colors {
+                self.restore_lighting(settings)?;
+            }
+            return self.set_bank_indicator(&settings.active_bank);
+        }
         let frame = settings.color.as_ref().map(|color| lighting::frame(&self.leds, color,
             if settings.per_key_enabled { Some(&settings.key_colors) } else { None })).transpose()?;
         self.release();
@@ -204,17 +229,17 @@ impl Keyboard {
             self.original_mode = Some(mode);
             self.link.call(i, 1, &[2])?;
         }
-        self.apply_lighting(settings, frame.as_deref())?;
-        self.link.events.borrow_mut().clear();
+        // Drop G-key samples from the old input session before re-enabling it.
+        // M-key and wake reports received during configuration still need delivery.
+        if let Some(gkeys) = self.gkeys {
+            self.link.events.borrow_mut().retain(|(feature, _, _)| *feature != gkeys);
+        }
         if settings.controls_banks() && let Some(i) = self.gkeys {
             self.diverted = true;
             self.link.call(i, 2, &[1])?;
-            if let Some(mkeys) = self.mkeys {
-                let bit = banks::NAMES.iter().position(|b| *b == settings.active_bank).ok_or("Unknown G915 profile")?;
-                self.link.call(mkeys, 1, &[1 << bit])?;
-            }
+            self.set_bank_indicator(&settings.active_bank)?;
         }
-        Ok(())
+        self.apply_lighting(settings, frame.as_deref())
     }
     fn apply_lighting(&mut self, settings: &KeyboardSettings, frame: Option<&[(u8, [u8; 3])]>) -> Result<(), String> {
         if let (Some(i), Some(color)) = (self.rgb, &settings.color) {
@@ -292,28 +317,34 @@ pub fn probe() -> Result<KeyboardStatus, String> {
 }
 
 pub fn spawn(commands: Receiver<KeyboardCommand>, publish: impl Fn(KeyboardStatus) + Send + 'static,
-    shutdown: Arc<AtomicBool>, injector: Arc<dyn InputInjector>, config_dir: Option<std::path::PathBuf>) -> std::io::Result<JoinHandle<()>> {
+    shutdown: Arc<AtomicBool>, injector: Arc<dyn InputInjector>, shared: Arc<crate::profiles::shared::Shared>) -> std::io::Result<JoinHandle<()>> {
     thread::Builder::new().name("g915".into()).spawn(move || {
-        let settings_path = config_dir.map(|p| p.join("g915.json"));
-        let mut settings = settings_path.as_ref().and_then(|p| std::fs::read(p).ok())
-            .and_then(|b| serde_json::from_slice::<KeyboardSettings>(&b).ok())
-            .filter(|s| s.validate().is_ok()).unwrap_or_default();
+        let mut bank_generation=shared.target().generation;
+        let mut last_banks = std::collections::BTreeMap::<String,String>::new();
         let mut remapper = crate::remap::Service::new(injector.clone());
         let mut api = match HidApi::new() { Ok(a) => a, Err(e) => {
             publish(KeyboardStatus { error: true, message: Some(e.to_string()), ..Default::default() }); return;
         }};
         while !shutdown.load(Ordering::Relaxed) {
+            let mut target=shared.target();
+            if target.generation!=bank_generation {
+                last_banks.clear();
+                bank_generation=target.generation;
+            }
+            let mut settings=shared.devices(&target.id).keyboard;
+            if let Some(bank)=last_banks.get(&target.id){settings.active_bank=bank.clone();}
             let _ = api.refresh_devices();
             if let Some(mut keyboard) = find(&api) {
                 let (tx, rx) = mpsc::channel();
                 let mut engine = Engine::new(injector.clone(), tx, profiles::from_dto(settings.profile.clone()).unwrap().profile);
                 engine.handle(DeviceEvent::Connected);
-                if let Err(error) = activate(&mut keyboard, &mut engine, &mut remapper, &settings) {
+                if let Err(error) = activate(&mut keyboard, &mut engine, &mut remapper, &settings, Activation::Configure) {
                     keyboard.release();
                     let _ = remapper.configure(Default::default());
                     keyboard.status.error = true;
                     keyboard.status.message = Some(error);
                 }
+                keyboard.status.app_profile=target.id.clone();
                 keyboard.status.settings = settings.clone();
                 keyboard.status.regular_active = remapper.is_active();
                 publish(keyboard.status.clone());
@@ -324,13 +355,42 @@ pub fn spawn(commands: Receiver<KeyboardCommand>, publish: impl Fn(KeyboardStatu
                 let mut health = Instant::now();
                 let mut reconfigured = Instant::now() - Duration::from_secs(2);
                 while !shutdown.load(Ordering::Relaxed) {
+                    let active=shared.target();
+                    if active.id!=target.id || active.generation!=target.generation {
+                        if active.generation!=bank_generation {
+                            last_banks.clear();
+                            bank_generation=active.generation;
+                        } else {
+                            last_banks.insert(target.id.clone(),settings.active_bank.clone());
+                        }
+                        target=active;
+                        settings=shared.devices(&target.id).keyboard;
+                        if let Some(bank)=last_banks.get(&target.id){settings.active_bank=bank.clone();}
+                        let result=activate(&mut keyboard,&mut engine,&mut remapper,&settings,Activation::Configure);
+                        if result.is_err(){keyboard.release();let _=remapper.configure(Default::default());}
+                        keyboard.status.error=result.is_err();
+                        keyboard.status.message=result.err();
+                        keyboard.status.settings=settings.clone();
+                        keyboard.status.app_profile=target.id.clone();
+                        keyboard.status.regular_active=remapper.is_active();
+                        publish(keyboard.status.clone());
+                    }
                     while let Ok(command) = commands.try_recv() {
-                        let next = match command {
-                            KeyboardCommand::Apply(next) => next,
-                            KeyboardCommand::SwitchBank(bank) => {
+                        if let KeyboardCommand::Apply(scope,_) | KeyboardCommand::SwitchBank(scope,_) = &command
+                            && (*scope!=target.id || *scope!=shared.target().id) {
+                            let mut rejected=keyboard.status.clone();
+                            rejected.error=true;
+                            rejected.message=Some("Return to the app profile you were editing before saving.".into());
+                            keyboard.status.revision+=1;rejected.revision=keyboard.status.revision;
+                            publish(rejected);
+                            continue;
+                        }
+                        let (next, activation) = match command {
+                            KeyboardCommand::Apply(_,next) => (next, Activation::Configure),
+                            KeyboardCommand::SwitchBank(_,bank) => {
                                 let mut next = settings.clone();
                                 next.active_bank = bank;
-                                Box::new(next)
+                                (Box::new(next), Activation::SwitchBank)
                             }
                             KeyboardCommand::PauseRegular => {
                                 let result = remapper.configure(Default::default());
@@ -341,12 +401,8 @@ pub fn spawn(commands: Receiver<KeyboardCommand>, publish: impl Fn(KeyboardStatu
                                 continue;
                             }
                         };
-                        let result = activate(&mut keyboard, &mut engine, &mut remapper, &next).and_then(|()| {
-                            let path = settings_path.as_ref().ok_or("No configuration directory")?;
-                            if let Some(parent) = path.parent() { std::fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
-                            let temp = path.with_extension("json.tmp");
-                            std::fs::write(&temp, serde_json::to_vec_pretty(&next).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-                            std::fs::rename(temp, path).map_err(|e| e.to_string())
+                        let result = activate(&mut keyboard, &mut engine, &mut remapper, &next, activation).and_then(|()| {
+                            shared.save_device(&target.id,|devices|devices.keyboard=(*next).clone())
                         });
                         if let Err(e) = result {
                             engine.handle(DeviceEvent::Disconnected);
@@ -356,11 +412,11 @@ pub fn spawn(commands: Receiver<KeyboardCommand>, publish: impl Fn(KeyboardStatu
                             keyboard.status.message = Some(e);
                         } else {
                             settings = *next;
+                            last_banks.insert(target.id.clone(),settings.active_bank.clone());
                             keyboard.status.settings = settings.clone();
                             keyboard.status.error = false;
                             keyboard.status.message = Some("G915 settings saved".into());
                         }
-                        keyboard.status.held = 0;
                         keyboard.status.regular_active = remapper.is_active();
                         keyboard.status.revision += 1;
                         publish(keyboard.status.clone());
@@ -371,7 +427,7 @@ pub fn spawn(commands: Receiver<KeyboardCommand>, publish: impl Fn(KeyboardStatu
                             reconfigured = Instant::now();
                             engine.handle(DeviceEvent::Disconnected);
                             let _ = remapper.configure(Default::default());
-                            let result = activate(&mut keyboard, &mut engine, &mut remapper, &settings);
+                            let result = activate(&mut keyboard, &mut engine, &mut remapper, &settings, Activation::Configure);
                             keyboard.status.error = result.is_err();
                             keyboard.status.message = result.err();
                             if !keyboard.status.error { engine.handle(DeviceEvent::Connected); }
@@ -388,22 +444,35 @@ pub fn spawn(commands: Receiver<KeyboardCommand>, publish: impl Fn(KeyboardStatu
                                 }
                                 keyboard.status.held = mask;
                             } else if Some(feature) == keyboard.mkeys
-                                && let Some(bank) = banks::from_mask(data[0])
+                                && let Some(bank) = banks::pressed_bank(&mut keyboard.m_held, data[0])
                                 && bank != settings.active_bank {
                                 crate::lighting::hub().activity();
                                 let mut next = settings.clone();
                                 next.active_bank = bank.into();
-                                match activate(&mut keyboard, &mut engine, &mut remapper, &next) {
+                                match activate(&mut keyboard, &mut engine, &mut remapper, &next, Activation::SwitchBank) {
                                     Ok(()) => {
                                         settings = next;
+                                        last_banks.insert(target.id.clone(),settings.active_bank.clone());
                                         keyboard.status.settings = settings.clone();
                                         keyboard.status.message = Some(format!("G915 profile {bank} active"));
+                                        log::info!("G915 physical profile switch to {bank}");
                                     }
                                     Err(error) => {
+                                        log::warn!("G915 physical profile switch to {bank} failed: {error}");
+                                        // A lost transport or a repeatedly busy keyboard may still
+                                        // answer health pings. Reacquire it instead of leaving M keys
+                                        // disabled until the user manually saves the configuration.
+                                        let reconnect = error == "No response" || error.contains("Busy")
+                                            || error.starts_with("Write failed") || error.starts_with("Read failed");
                                         keyboard.release();
                                         let _ = remapper.configure(Default::default());
                                         keyboard.status.error = true;
                                         keyboard.status.message = Some(error);
+                                        if reconnect {
+                                            keyboard.status.regular_active = remapper.is_active();
+                                            publish(keyboard.status.clone());
+                                            break;
+                                        }
                                     }
                                 }
                                 keyboard.status.regular_active = remapper.is_active();
@@ -452,7 +521,7 @@ pub fn spawn(commands: Receiver<KeyboardCommand>, publish: impl Fn(KeyboardStatu
                 let _ = remapper.configure(Default::default());
                 keyboard.release();
             }
-            publish(KeyboardStatus { settings: settings.clone(), ..Default::default() });
+            publish(KeyboardStatus { app_profile:target.id.clone(), settings: settings.clone(), ..Default::default() });
             // Discard stale changes queued before disconnect; they must be explicitly retried.
             while commands.try_recv().is_ok() {}
             for _ in 0..30 {
@@ -466,13 +535,15 @@ pub fn spawn(commands: Receiver<KeyboardCommand>, publish: impl Fn(KeyboardStatu
 // All bank changes release held outputs and stop macro players before replacing
 // either map. A failure leaves input unmapped, never a partially active profile.
 fn activate(keyboard: &mut Keyboard, engine: &mut Engine, remapper: &mut crate::remap::Service,
-    settings: &KeyboardSettings) -> Result<(), String> {
+    settings: &KeyboardSettings, activation: Activation) -> Result<(), String> {
     settings.validate()?;
     engine.handle(DeviceEvent::Disconnected);
     remapper.configure(Default::default())?;
-    keyboard.status.held = 0;
+    // A G-key held across a live bank switch must be released before it
+    // can trigger its new assignment. Its output was released above.
+    if activation == Activation::Configure || !keyboard.diverted { keyboard.status.held = 0; }
     let effective = settings.for_bank(&settings.active_bank);
-    keyboard.apply(&effective)?;
+    keyboard.apply(&effective, activation)?;
     apply_regular(remapper, &effective)?;
     engine.set_profile(profiles::from_dto(settings.profile.clone()).map_err(|e| e.to_string())?.profile);
     engine.handle(DeviceEvent::Connected);

@@ -1,43 +1,125 @@
 //! Ordinary-key assignment validation, suppression decisions, and action playback.
 //! The Windows hook only routes events; this module has no system dependencies.
-use std::{collections::{BTreeMap, BTreeSet}, sync::{Arc, Mutex, atomic::{AtomicBool, AtomicUsize, Ordering}}, time::Duration};
+use crate::{
+    engine::{
+        action::{Action, MacroMode},
+        macros::{self, MacroHandle},
+    },
+    keycode::{KeyCode, MouseButton},
+    platform::{InputInjector, PlatformResult},
+    profiles::format::{ActionDto, MacroDto, macro_from_dto, parse_action},
+};
 use indexmap::IndexMap;
-use crate::{engine::{action::{Action, MacroMode}, macros::{self, MacroHandle}}, keycode::{KeyCode, MouseButton},
-    platform::{InputInjector, PlatformResult}, profiles::format::{ActionDto, MacroDto, macro_from_dto, parse_action}};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 pub type Assignments = BTreeMap<KeyCode, Action>;
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Observed {
+    Key(KeyCode, bool),
+    Reset,
+    Pause,
+}
+pub(crate) type Observer = Option<std::sync::mpsc::Sender<Observed>>;
 
 pub(crate) struct Service {
     #[cfg(windows)]
-    inner: Option<crate::platform::windows::remapper::Remapper>,
+    inner: Arc<std::sync::OnceLock<crate::platform::windows::remapper::Remapper>>,
     #[cfg(windows)]
     injector: Arc<dyn InputInjector>,
+    raw_naga: bool,
 }
 
 impl Service {
     pub fn new(_injector: Arc<dyn InputInjector>) -> Self {
-        Self { #[cfg(windows)] inner: None, #[cfg(windows)] injector: _injector }
+        Self {
+            #[cfg(windows)]
+            inner: Arc::default(),
+            #[cfg(windows)]
+            injector: _injector,
+            raw_naga: false,
+        }
+    }
+    pub fn naga(injector: Arc<dyn InputInjector>) -> Self {
+        Self {
+            raw_naga: true,
+            ..Self::new(injector)
+        }
+    }
+    pub fn naga_input(&self) -> crate::platform::NagaInput {
+        #[cfg(windows)]
+        {
+            let inner = self.inner.clone();
+            Box::new(move |key, down, time| {
+                if let Some(router) = inner.get() {
+                    router.naga_input(key, down, time);
+                }
+            })
+        }
+        #[cfg(not(windows))]
+        { Box::new(|_, _, _| {}) }
     }
     pub fn configure(&mut self, assignments: Assignments) -> Result<(), String> {
-        #[cfg(windows)] {
-            if self.inner.is_none() && !assignments.is_empty() {
-                self.inner = Some(crate::platform::windows::remapper::Remapper::start(self.injector.clone())?);
+        self.configure_observed(assignments, None)
+    }
+    pub fn configure_observed(
+        &mut self,
+        assignments: Assignments,
+        observer: Observer,
+    ) -> Result<(), String> {
+        #[cfg(windows)]
+        {
+            if self.inner.get().is_none() && !assignments.is_empty() {
+                let router = crate::platform::windows::remapper::Remapper::start(
+                    self.injector.clone(),
+                )?;
+                let _ = self.inner.set(router);
             }
-            if let Some(inner) = &self.inner { inner.configure(assignments)?; }
+            if let Some(inner) = self.inner.get() {
+                inner.configure_source(assignments, observer, self.raw_naga)?;
+            }
             Ok(())
         }
-        #[cfg(not(windows))] {
-            if assignments.is_empty() { Ok(()) } else { Err("Regular-key assignments currently require Windows".into()) }
+        #[cfg(not(windows))]
+        {
+            let _ = (observer, self.raw_naga);
+            if assignments.is_empty() {
+                Ok(())
+            } else {
+                Err("Regular-key assignments currently require Windows".into())
+            }
         }
     }
     pub fn is_active(&self) -> bool {
-        #[cfg(windows)] { self.inner.as_ref().is_some_and(|inner| inner.is_active()) }
-        #[cfg(not(windows))] { false }
+        #[cfg(windows)]
+        {
+            self.inner.get().is_some_and(|inner| inner.is_active())
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
     }
 }
 
-pub fn compile(keys: &BTreeMap<String, ActionDto>, library: &IndexMap<String, MacroDto>) -> Result<Assignments, String> {
-    let macros = library.iter().map(|(n, m)| Ok((n.clone(), Arc::new(macro_from_dto(n, m).map_err(|e| e.to_string())?))))
+pub fn compile(
+    keys: &BTreeMap<String, ActionDto>,
+    library: &IndexMap<String, MacroDto>,
+) -> Result<Assignments, String> {
+    let macros = library
+        .iter()
+        .map(|(n, m)| {
+            Ok((
+                n.clone(),
+                Arc::new(macro_from_dto(n, m).map_err(|e| e.to_string())?),
+            ))
+        })
         .collect::<Result<IndexMap<_, _>, String>>()?;
     let mut out = BTreeMap::new();
     for (source, dto) in keys {
@@ -46,7 +128,9 @@ pub fn compile(keys: &BTreeMap<String, ActionDto>, library: &IndexMap<String, Ma
         if matches!(action, Action::Pad(_) | Action::TapDance(_)) {
             return Err("Regular keys support keys, shortcuts, mouse actions and macros".into());
         }
-        if out.insert(key, action).is_some() { return Err(format!("Duplicate source key: {source}")); }
+        if out.insert(key, action).is_some() {
+            return Err(format!("Duplicate source key: {source}"));
+        }
     }
     Ok(out)
 }
@@ -61,33 +145,55 @@ pub(crate) struct Gate {
 }
 
 #[derive(Debug, PartialEq)]
-pub(crate) enum Route { Pass, Suppress, Map }
+pub(crate) enum Route {
+    Pass,
+    Suppress,
+    Map,
+}
 
 impl Gate {
     pub fn configure(&mut self, keys: impl Iterator<Item = KeyCode>) {
         self.keys = keys.collect();
         self.blocked.extend(self.suppressed.iter().copied());
-        self.passthrough.extend(self.physical.difference(&self.suppressed).copied());
+        self.passthrough
+            .extend(self.physical.difference(&self.suppressed).copied());
     }
 
-    pub fn held(&self, key: KeyCode) -> bool { self.physical.contains(&key) }
+    pub fn held(&self, key: KeyCode) -> bool {
+        self.physical.contains(&key)
+    }
 
     pub fn event(&mut self, key: KeyCode, down: bool) -> Route {
-        if down { self.physical.insert(key); } else { self.physical.remove(&key); }
+        if down {
+            self.physical.insert(key);
+        } else {
+            self.physical.remove(&key);
+        }
         if self.passthrough.contains(&key) {
-            if !down { self.passthrough.remove(&key); }
+            if !down {
+                self.passthrough.remove(&key);
+            }
             return Route::Pass;
         }
         if self.blocked.contains(&key) {
-            if !down { self.blocked.remove(&key); self.suppressed.remove(&key); }
+            if !down {
+                self.blocked.remove(&key);
+                self.suppressed.remove(&key);
+            }
             return Route::Suppress;
         }
         if self.suppressed.contains(&key) {
-            if !down { self.suppressed.remove(&key); }
+            if !down {
+                self.suppressed.remove(&key);
+            }
             return Route::Map;
         }
-        if down && self.keys.contains(&key) { self.suppressed.insert(key); Route::Map }
-        else { Route::Pass }
+        if down && self.keys.contains(&key) {
+            self.suppressed.insert(key);
+            Route::Map
+        } else {
+            Route::Pass
+        }
     }
 }
 
@@ -104,24 +210,46 @@ pub(crate) struct KeyOwnership {
     outputs: Vec<AtomicUsize>,
 }
 impl Default for KeyOwnership {
-    fn default() -> Self { Self { physical: KeyCode::ALL.iter().map(|_| AtomicBool::new(false)).collect(),
-        outputs: KeyCode::ALL.iter().map(|_| AtomicUsize::new(0)).collect() } }
+    fn default() -> Self {
+        Self {
+            physical: KeyCode::ALL
+                .iter()
+                .map(|_| AtomicBool::new(false))
+                .collect(),
+            outputs: KeyCode::ALL.iter().map(|_| AtomicUsize::new(0)).collect(),
+        }
+    }
 }
 impl KeyOwnership {
-    pub fn physical(&self, key: KeyCode, down: bool) { self.physical[key as usize].store(down, Ordering::Release); }
-    pub fn output_held(&self, key: KeyCode) -> bool { self.outputs[key as usize].load(Ordering::Acquire) > 0 }
+    pub fn physical(&self, key: KeyCode, down: bool) {
+        self.physical[key as usize].store(down, Ordering::Release);
+    }
+    pub fn output_held(&self, key: KeyCode) -> bool {
+        self.outputs[key as usize].load(Ordering::Acquire) > 0
+    }
 }
 
 impl CountedInjector {
-    fn count<K: Ord + Copy>(counts: &Mutex<BTreeMap<K, usize>>, key: K, down: bool, send: impl FnOnce() -> PlatformResult) -> PlatformResult {
+    fn count<K: Ord + Copy>(
+        counts: &Mutex<BTreeMap<K, usize>>,
+        key: K,
+        down: bool,
+        send: impl FnOnce() -> PlatformResult,
+    ) -> PlatformResult {
         let mut counts = counts.lock().unwrap();
         if down {
             let count = counts.entry(key).or_default();
-            if *count == 0 { send()?; }
+            if *count == 0 {
+                send()?;
+            }
             *count += 1;
         } else if let Some(count) = counts.get_mut(&key) {
-            if *count > 1 { *count -= 1; }
-            else { send()?; counts.remove(&key); }
+            if *count > 1 {
+                *count -= 1;
+            } else {
+                send()?;
+                counts.remove(&key);
+            }
         }
         Ok(())
     }
@@ -132,23 +260,35 @@ impl InputInjector for CountedInjector {
         let mut counts = self.keys.lock().unwrap();
         let count = counts.get(&key).copied().unwrap_or(0);
         if down {
-            if count == 0 && !self.ownership.physical[key as usize].load(Ordering::Acquire) { self.inner.key(key, true)?; }
+            if count == 0 && !self.ownership.physical[key as usize].load(Ordering::Acquire) {
+                self.inner.key(key, true)?;
+            }
             counts.insert(key, count + 1);
             self.ownership.outputs[key as usize].store(count + 1, Ordering::Release);
         } else if count > 0 {
             if count == 1 {
-                if !self.ownership.physical[key as usize].load(Ordering::Acquire) { self.inner.key(key, false)?; }
+                if !self.ownership.physical[key as usize].load(Ordering::Acquire) {
+                    self.inner.key(key, false)?;
+                }
                 counts.remove(&key);
-            } else { counts.insert(key, count - 1); }
+            } else {
+                counts.insert(key, count - 1);
+            }
             self.ownership.outputs[key as usize].store(count - 1, Ordering::Release);
         }
         Ok(())
     }
     fn mouse_button(&self, button: MouseButton, down: bool) -> PlatformResult {
-        Self::count(&self.buttons, button as u8, down, || self.inner.mouse_button(button, down))
+        Self::count(&self.buttons, button as u8, down, || {
+            self.inner.mouse_button(button, down)
+        })
     }
-    fn mouse_wheel(&self, delta: i32, horizontal: bool) -> PlatformResult { self.inner.mouse_wheel(delta, horizontal) }
-    fn mouse_move(&self, dx: i32, dy: i32) -> PlatformResult { self.inner.mouse_move(dx, dy) }
+    fn mouse_wheel(&self, delta: i32, horizontal: bool) -> PlatformResult {
+        self.inner.mouse_wheel(delta, horizontal)
+    }
+    fn mouse_move(&self, dx: i32, dy: i32) -> PlatformResult {
+        self.inner.mouse_move(dx, dy)
+    }
 }
 
 pub(crate) struct Player {
@@ -165,58 +305,122 @@ impl Player {
     }
 
     pub fn with_ownership(injector: Arc<dyn InputInjector>, ownership: Arc<KeyOwnership>) -> Self {
-        Self { assignments: BTreeMap::new(), held: BTreeSet::new(), macros: BTreeMap::new(),
-            injector: Arc::new(CountedInjector { inner: injector, keys: Mutex::default(), buttons: Mutex::default(), ownership }) }
+        Self {
+            assignments: BTreeMap::new(),
+            held: BTreeSet::new(),
+            macros: BTreeMap::new(),
+            injector: Arc::new(CountedInjector {
+                inner: injector,
+                keys: Mutex::default(),
+                buttons: Mutex::default(),
+                ownership,
+            }),
+        }
     }
 
-    pub fn configure(&mut self, assignments: Assignments) { self.release(); self.assignments = assignments; }
+    pub fn configure(&mut self, assignments: Assignments) {
+        self.release();
+        self.assignments = assignments;
+    }
 
     pub fn event(&mut self, source: KeyCode, down: bool) {
-        let Some(action) = self.assignments.get(&source).cloned() else { return };
-        let repeat = if down { !self.held.insert(source) } else { !self.held.remove(&source) };
-        if !down && repeat { return; }
+        let Some(action) = self.assignments.get(&source).cloned() else {
+            return;
+        };
+        let repeat = if down {
+            !self.held.insert(source)
+        } else {
+            !self.held.remove(&source)
+        };
+        if !down && repeat {
+            return;
+        }
         let result = match action {
-            Action::Lighting(mode) if down && !repeat => { let _ = crate::lighting::hub().select(mode); Ok(()) },
+            Action::Lighting(mode) if down && !repeat => {
+                let _ = crate::lighting::hub().select(mode);
+                Ok(())
+            }
             Action::Key(chord) if down && repeat => {
                 // Forward hardware repeat as another down, without acquiring a second hold.
-                chord.keys().last().map_or(Ok(()), |k| self.injector.inner.key(*k, true))
+                chord
+                    .keys()
+                    .last()
+                    .map_or(Ok(()), |k| self.injector.inner.key(*k, true))
             }
             Action::Key(chord) => {
-                let keys: Vec<_> = if down { chord.keys().to_vec() } else { chord.keys().iter().rev().copied().collect() };
-                keys.into_iter().try_for_each(|key| self.injector.key(key, down))
+                let keys: Vec<_> = if down {
+                    chord.keys().to_vec()
+                } else {
+                    chord.keys().iter().rev().copied().collect()
+                };
+                keys.into_iter()
+                    .try_for_each(|key| self.injector.key(key, down))
             }
             Action::MouseButton(button) if !repeat => self.injector.mouse_button(button, down),
-            Action::Wheel { delta, horizontal } if down => self.injector.mouse_wheel(delta, horizontal),
+            Action::Wheel { delta, horizontal } if down => {
+                self.injector.mouse_wheel(delta, horizontal)
+            }
             Action::Macro(mac) if !repeat => {
                 if down {
-                    let running = self.macros.get(&source).is_some_and(|(_, h)| !h.is_finished());
+                    let running = self
+                        .macros
+                        .get(&source)
+                        .is_some_and(|(_, h)| !h.is_finished());
                     if running && mac.mode == MacroMode::Toggle {
-                        if let Some((_, h)) = self.macros.remove(&source) { h.cancel(); h.wait(Duration::from_millis(500)); }
+                        if let Some((_, h)) = self.macros.remove(&source) {
+                            h.cancel();
+                            h.wait(Duration::from_millis(500));
+                        }
                     } else if !running {
-                        match macros::spawn(self.injector.clone(), mac.clone(), mac.mode != MacroMode::Once) {
-                            Ok(h) => { self.macros.insert(source, (mac.mode, h)); }
+                        match macros::spawn(
+                            self.injector.clone(),
+                            mac.clone(),
+                            mac.mode != MacroMode::Once,
+                        ) {
+                            Ok(h) => {
+                                self.macros.insert(source, (mac.mode, h));
+                            }
                             Err(e) => log::error!("regular-key macro: {e}"),
                         }
                     }
-                } else if self.macros.get(&source).is_some_and(|(mode, _)| *mode == MacroMode::RepeatWhileHeld)
-                    && let Some((_, h)) = self.macros.remove(&source) { h.cancel(); h.wait(Duration::from_millis(500)); }
+                } else if self
+                    .macros
+                    .get(&source)
+                    .is_some_and(|(mode, _)| *mode == MacroMode::RepeatWhileHeld)
+                    && let Some((_, h)) = self.macros.remove(&source)
+                {
+                    h.cancel();
+                    h.wait(Duration::from_millis(500));
+                }
                 Ok(())
             }
             _ => Ok(()),
         };
-        if let Err(e) = result { log::error!("regular-key assignment: {e}"); }
+        if let Err(e) = result {
+            log::error!("regular-key assignment: {e}");
+        }
     }
 
     pub fn release(&mut self) {
-        for (_, handle) in self.macros.values() { handle.cancel(); }
-        for (_, handle) in self.macros.values() { handle.wait(Duration::from_millis(500)); }
+        for (_, handle) in self.macros.values() {
+            handle.cancel();
+        }
+        for (_, handle) in self.macros.values() {
+            handle.wait(Duration::from_millis(500));
+        }
         self.macros.clear();
-        for key in self.held.clone() { self.event(key, false); }
+        for key in self.held.clone() {
+            self.event(key, false);
+        }
         self.held.clear();
     }
 }
 
-impl Drop for Player { fn drop(&mut self) { self.release(); } }
+impl Drop for Player {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -267,7 +471,14 @@ mod tests {
         player.event(KeyCode::A, true);
         player.event(KeyCode::A, true);
         player.event(KeyCode::A, false);
-        assert_eq!(recorder.take(), vec![Injected::Key(KeyCode::B, true), Injected::Key(KeyCode::B, true), Injected::Key(KeyCode::B, false)]);
+        assert_eq!(
+            recorder.take(),
+            vec![
+                Injected::Key(KeyCode::B, true),
+                Injected::Key(KeyCode::B, true),
+                Injected::Key(KeyCode::B, false)
+            ]
+        );
         player.release();
         assert!(recorder.take().is_empty());
     }
@@ -280,10 +491,23 @@ mod tests {
         player.event(KeyCode::F6, true);
         player.event(KeyCode::F7, true);
         player.event(KeyCode::F6, false);
-        assert_eq!(recorder.take(), vec![Injected::Key(KeyCode::LeftCtrl, true), Injected::Key(KeyCode::C, true),
-            Injected::Key(KeyCode::V, true), Injected::Key(KeyCode::C, false)]);
+        assert_eq!(
+            recorder.take(),
+            vec![
+                Injected::Key(KeyCode::LeftCtrl, true),
+                Injected::Key(KeyCode::C, true),
+                Injected::Key(KeyCode::V, true),
+                Injected::Key(KeyCode::C, false)
+            ]
+        );
         player.release();
-        assert_eq!(recorder.take(), vec![Injected::Key(KeyCode::V, false), Injected::Key(KeyCode::LeftCtrl, false)]);
+        assert_eq!(
+            recorder.take(),
+            vec![
+                Injected::Key(KeyCode::V, false),
+                Injected::Key(KeyCode::LeftCtrl, false)
+            ]
+        );
     }
 
     #[test]
@@ -297,7 +521,13 @@ mod tests {
         assert!(ownership.output_held(KeyCode::LeftCtrl));
         player.configure(assignments(r#"{"F6":"F5"}"#));
         assert!(!ownership.output_held(KeyCode::LeftCtrl));
-        assert_eq!(recorder.take(), vec![Injected::Key(KeyCode::C, true), Injected::Key(KeyCode::C, false)]);
+        assert_eq!(
+            recorder.take(),
+            vec![
+                Injected::Key(KeyCode::C, true),
+                Injected::Key(KeyCode::C, false)
+            ]
+        );
     }
 
     #[test]
@@ -315,15 +545,26 @@ mod tests {
         let recorder = Arc::new(RecordingInjector::new());
         let mut player = Player::new(recorder.clone());
         let keys = serde_json::from_str(r#"{"F6":{"macro":"hold"}}"#).unwrap();
-        let library = serde_json::from_str(r#"{"hold":{"mode":"repeat_while_held","steps":["down X","wait 60000","up X"]}}"#).unwrap();
+        let library = serde_json::from_str(
+            r#"{"hold":{"mode":"repeat_while_held","steps":["down X","wait 60000","up X"]}}"#,
+        )
+        .unwrap();
         player.configure(compile(&keys, &library).unwrap());
         player.event(KeyCode::F6, true);
         for _ in 0..100 {
-            if player.injector.ownership.output_held(KeyCode::X) { break; }
+            if player.injector.ownership.output_held(KeyCode::X) {
+                break;
+            }
             std::thread::sleep(Duration::from_millis(2));
         }
         assert!(player.injector.ownership.output_held(KeyCode::X));
         player.configure(BTreeMap::new());
-        assert_eq!(recorder.take(), vec![Injected::Key(KeyCode::X, true), Injected::Key(KeyCode::X, false)]);
+        assert_eq!(
+            recorder.take(),
+            vec![
+                Injected::Key(KeyCode::X, true),
+                Injected::Key(KeyCode::X, false)
+            ]
+        );
     }
 }

@@ -14,6 +14,7 @@
 
 mod backup;
 mod conflicts;
+mod game_catalog;
 mod i18n;
 mod library;
 mod profiles_io;
@@ -59,12 +60,16 @@ struct Status {
     headset: Option<HeadsetStatus>,
     keyboard: Option<g13_daemon::keyboard::KeyboardStatus>,
     microphone: Option<g13_daemon::microphone::Status>,
+    razer: Option<g13_daemon::razer::Status>,
+    pedal: Option<g13_daemon::footswitch::Status>,
 }
 
 /// Event pushed to the front-end (`g13` channel).
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Ev {
+    AppProfiles,
+    Pedal { status:Box<g13_daemon::footswitch::Status> },
     Key { key: String, pressed: bool },
     Bank { bank: String },
     Profile { id: String },
@@ -83,9 +88,11 @@ enum Ev {
     Headset { status: Box<HeadsetStatus> },
     Keyboard { status: Box<g13_daemon::keyboard::KeyboardStatus> },
     Microphone { status: Box<g13_daemon::microphone::Status> },
+    Razer { status: Box<g13_daemon::razer::Status> },
 }
 
 struct AppState {
+    game_catalog: Mutex<Option<g13_daemon::profiles::game_catalog::Catalog>>,
     runtime: Mutex<Option<Runtime>>,
     profiles_dir: Option<PathBuf>,
     status: Arc<Mutex<Status>>,
@@ -131,6 +138,15 @@ fn set_lighting(settings: g13_daemon::lighting::Settings) -> Result<(), String> 
 #[tauri::command]
 fn select_lighting(mode: g13_daemon::lighting::Mode) -> Result<(), String> { g13_daemon::lighting::hub().select(mode) }
 
+#[tauri::command]
+fn install_stream_deck_action(app: AppHandle) -> Result<(), String> {
+    let package = app.path().resource_dir().map_err(|e| e.to_string())?
+        .join("StreamDeck").join("org.gnexus.lighting.streamDeckPlugin");
+    if !package.is_file() { return Err("The Stream Deck action is included in the Windows installer.".into()); }
+    app.opener().open_path(package.to_string_lossy().into_owned(), None::<&str>)
+        .map_err(|e| format!("Open the plug-in with the Elgato Stream Deck app: {e}"))
+}
+
 // ---- commands ------------------------------------------------------------------
 
 #[tauri::command]
@@ -142,6 +158,41 @@ fn get_status(state: State<AppState>) -> Status {
 #[tauri::command]
 fn get_mouse(state: State<AppState>) -> Option<MouseStatus> {
     state.status.lock().unwrap().mouse.clone()
+}
+
+#[tauri::command]
+fn set_razer_lighting(state: State<AppState>, app_profile:String, settings: g13_daemon::razer::Settings) -> Result<(), String> {
+    settings.validate()?;
+    if !state.status.lock().unwrap().razer.as_ref().is_some_and(|m| m.connected) { return Err("Naga V2 Pro is not connected".into()); }
+    state.runtime.lock().unwrap().as_ref().ok_or("Engine stopped")?.razer(app_profile,settings)
+}
+
+#[tauri::command]
+async fn save_footswitch(
+    state: State<'_, AppState>,
+    app_profile: String,
+    assignment: Option<g13_daemon::footswitch::Assignment>,
+) -> Result<g13_daemon::footswitch::Status, String> {
+    if let Some(binding) = &assignment {
+        binding.record()?;
+    }
+    let tx = state.runtime.lock().unwrap().as_ref().ok_or("Engine stopped")?.footswitch()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let (reply, result) = std::sync::mpsc::channel();
+        tx.send(g13_daemon::footswitch::Save { profile: app_profile, assignment, reply })
+            .map_err(|_| "FS22 worker stopped")?;
+        result.recv().map_err(|_| "FS22 worker stopped")?
+    }).await.map_err(|e| e.to_string())?
+}
+#[tauri::command]
+fn get_app_profiles(state: State<AppState>) -> Result<g13_daemon::profiles::shared::Snapshot,String> {
+    Ok(state.runtime.lock().unwrap().as_ref().ok_or("Engine stopped")?.app_profiles.snapshot())
+}
+#[tauri::command]
+fn save_app_profiles(state:State<AppState>,controls:g13_daemon::razer::config::Controls,copies:std::collections::BTreeMap<String,String>,revision:u64)->Result<g13_daemon::profiles::shared::Snapshot,String>{
+    let shared=state.runtime.lock().unwrap().as_ref().ok_or("Engine stopped")?.app_profiles.clone();
+    shared.save_controls(&controls,&copies,revision)?;
+    Ok(shared.snapshot())
 }
 
 #[tauri::command]
@@ -159,30 +210,30 @@ fn set_microphone_control(state: State<AppState>, control: String, value: u8) ->
 }
 
 #[tauri::command]
-fn set_microphone_lighting(state: State<AppState>, settings: g13_daemon::microphone::Settings) -> Result<(), String> {
+fn set_microphone_lighting(state: State<AppState>, app_profile:String, settings: g13_daemon::microphone::Settings) -> Result<(), String> {
     settings.validate()?;
     if !state.status.lock().unwrap().microphone.as_ref().is_some_and(|m| m.connected) { return Err("Yeti GX is not connected".into()); }
-    state.runtime.lock().unwrap().as_ref().ok_or("Engine stopped")?.microphone(g13_daemon::microphone::Command::Lighting(settings))
+    state.runtime.lock().unwrap().as_ref().ok_or("Engine stopped")?.microphone(g13_daemon::microphone::Command::Lighting(app_profile,settings))
 }
 
 #[tauri::command]
-fn apply_keyboard(state: State<AppState>, settings: g13_daemon::keyboard::KeyboardSettings) -> Result<(), String> {
+fn apply_keyboard(state: State<AppState>, app_profile:String, settings: g13_daemon::keyboard::KeyboardSettings) -> Result<(), String> {
     settings.validate()?;
     if !state.status.lock().unwrap().keyboard.as_ref().is_some_and(|k| k.connected) {
         return Err("G915 is not connected".into());
     }
     state.runtime.lock().unwrap().as_ref().ok_or("Engine stopped")?
-        .keyboard(g13_daemon::keyboard::KeyboardCommand::Apply(Box::new(settings)))
+        .keyboard(g13_daemon::keyboard::KeyboardCommand::Apply(app_profile,Box::new(settings)))
 }
 
 #[tauri::command]
-fn switch_keyboard_bank(state: State<AppState>, bank: String) -> Result<(), String> {
+fn switch_keyboard_bank(state: State<AppState>, app_profile:String, bank: String) -> Result<(), String> {
     g13_daemon::keyboard::banks::key(&bank)?;
     if !state.status.lock().unwrap().keyboard.as_ref().is_some_and(|k| k.connected) {
         return Err("G915 is not connected".into());
     }
     state.runtime.lock().unwrap().as_ref().ok_or("Engine stopped")?
-        .keyboard(g13_daemon::keyboard::KeyboardCommand::SwitchBank(bank))
+        .keyboard(g13_daemon::keyboard::KeyboardCommand::SwitchBank(app_profile,bank))
 }
 
 #[tauri::command]
@@ -510,10 +561,21 @@ fn load_profile(state: State<AppState>, id: String) -> Result<FileDto, String> {
 }
 
 #[tauri::command]
-fn save_profile(state: State<AppState>, id: String, profile: FileDto) -> Result<(), String> {
-    profiles_io::save(state.dir()?, &id, &profile)?;
+fn save_profile(state: State<AppState>, id: String, profile: FileDto, assigned_keys: Option<Vec<String>>) -> Result<Option<String>, String> {
+    let dir = state.dir()?;
+    let previous = profiles_io::load(dir, &id)?;
+    profiles_io::save(dir, &id, &profile)?;
+    let mut settings = state.settings.lock().unwrap();
+    let mut updated = settings.clone();
+    let cleared = updated.clear_assigned_overlay(&previous, &profile, &assigned_keys.unwrap_or_default());
+    if cleared.is_some() {
+        updated.save(state.settings_path.as_deref())?;
+        *settings = updated;
+        state.request(Request::SetOverlayKey(None));
+    }
+    drop(settings);
     state.rescan();
-    Ok(())
+    Ok(cleared)
 }
 
 #[tauri::command]
@@ -544,6 +606,21 @@ struct SettingsView {
     auto_backup_keep: u32,
     /// Date of the newest scheduled backup.
     last_backup: Option<String>,
+}
+
+#[tauri::command]
+fn color_palette(state: State<AppState>) -> Vec<String> {
+    state.settings.lock().unwrap().custom_colors.clone()
+}
+
+#[tauri::command]
+fn save_color_swatch(state: State<AppState>, color: String, remove: bool) -> Result<Vec<String>, String> {
+    let mut settings = state.settings.lock().unwrap();
+    let mut next = settings.clone();
+    next.edit_color(&color, remove)?;
+    next.save(state.settings_path.as_deref())?;
+    *settings = next;
+    Ok(settings.custom_colors.clone())
 }
 
 #[tauri::command]
@@ -725,7 +802,8 @@ async fn import_config(app: AppHandle, state: State<'_, AppState>) -> Result<Opt
     let b = backup::parse(&text)?;
     safety_backup(&app, &state, "avant-import")?;
     backup::restore_profiles(state.dir()?, &b)?;
-    backup::restore_files(state.dir()?, &b)?;
+    let shared=state.runtime.lock().unwrap().as_ref().map(|rt|rt.app_profiles.clone());
+    backup::restore_files(state.dir()?, &b,shared.as_deref())?;
     apply_settings(&app, &state, b.settings.clone(), Some(b.autostart))?;
     state.rescan();
     log::info!("configuration imported from {} ({} profiles)", path.display(), b.profiles.len());
@@ -738,6 +816,13 @@ async fn import_config(app: AppHandle, state: State<'_, AppState>) -> Result<Opt
 fn reset_config(app: AppHandle, state: State<AppState>) -> Result<(), String> {
     safety_backup(&app, &state, "avant-reinitialisation")?;
     backup::reset_profiles(state.dir()?)?;
+    let initial=g13_daemon::profiles::shared::Library::migrated(Default::default(),Default::default(),Default::default());
+    if let Some(rt)=state.runtime.lock().unwrap().as_ref() {
+        rt.app_profiles.restore(initial)?;
+    } else {
+        let path=state.dir()?.parent().ok_or("No configuration directory")?.join("app-profiles.json");
+        std::fs::write(path,serde_json::to_vec_pretty(&initial).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
+    }
     let language = state.settings.lock().unwrap().language.clone();
     // the language just chosen stays: resetting should not switch the UI language under the user
     apply_settings(&app, &state, Settings { language, ..Settings::default() }, None)?;
@@ -996,6 +1081,29 @@ struct ImportResult {
     skipped: Vec<String>,
 }
 
+#[tauri::command]
+async fn list_game_catalog(state: State<'_, AppState>, refresh: bool) -> Result<game_catalog::Summary,String> {
+    if !refresh && let Some(c)=state.game_catalog.lock().unwrap().as_ref() { return Ok(game_catalog::summary(c)); }
+    let config=state.dir()?.parent().ok_or("No configuration directory")?.to_path_buf();
+    let catalog=tauri::async_runtime::spawn_blocking(move || game_catalog::load(&config,refresh)).await.map_err(|e|e.to_string())?;
+    let summary=game_catalog::summary(&catalog);
+    *state.game_catalog.lock().unwrap()=Some(catalog);
+    Ok(summary)
+}
+
+#[tauri::command]
+fn game_catalog_entry(state: State<AppState>, id: String) -> Result<g13_daemon::profiles::game_catalog::Game,String> {
+    state.game_catalog.lock().unwrap().as_ref().and_then(|c|c.entries.iter().find(|g|g.id==id)).cloned().ok_or("Game profile not found; refresh the catalog".into())
+}
+
+#[tauri::command]
+fn create_game_profile(state: State<AppState>, id: String) -> Result<ImportResult,String> {
+    let game=state.game_catalog.lock().unwrap().as_ref().and_then(|c|c.entries.iter().find(|g|g.id==id)).cloned().ok_or("Game profile not found")?;
+    let profile_id=profiles_io::create_from(state.dir()?,game.profile.clone())?;
+    state.rescan();
+    Ok(ImportResult{id:profile_id,name:game.profile.name,skipped:game.notes})
+}
+
 /// Pick a Logitech Gaming Software XML profile and add it as a new profile.
 /// `async` so the blocking file dialog does not run on the main thread.
 #[tauri::command]
@@ -1249,6 +1357,15 @@ fn forward_events(app: AppHandle, rx: std::sync::mpsc::Receiver<UiEvent>, status
                             s.headset = Some((*st).clone());
                             Some(Ev::Headset { status: st })
                         }
+                        UiEvent::AppProfilesChanged => Some(Ev::AppProfiles),
+                        UiEvent::FootSwitch(st) => {
+                            s.pedal=Some((*st).clone());
+                            Some(Ev::Pedal {status:st})
+                        }
+                        UiEvent::Razer(st) => {
+                            s.razer = Some((*st).clone());
+                            Some(Ev::Razer { status: st })
+                        }
                         UiEvent::Microphone(st) => {
                             s.microphone = Some((*st).clone());
                             Some(Ev::Microphone { status: st })
@@ -1403,7 +1520,7 @@ fn main() {
     let command_args: Vec<String> = std::env::args().collect();
     if let Some(index) = command_args.iter().position(|a| a == "--lighting") {
         let result = command_args.get(index + 1).ok_or_else(|| "Missing lighting mode".to_string())
-            .and_then(|s| g13_daemon::lighting::parse_mode(s)).and_then(g13_daemon::lighting::remote_select);
+            .and_then(|s| g13_daemon::lighting::remote_command(s));
         if let Err(error) = &result { eprintln!("{error}"); }
         std::process::exit(if result.is_ok() { 0 } else { 1 });
     }
@@ -1445,6 +1562,7 @@ fn main() {
 
     let initial_ui_lang = settings.language.clone().unwrap_or_else(|| "en".into());
     let state = AppState {
+        game_catalog: Mutex::new(None),
         runtime: Mutex::new(runtime),
         profiles_dir,
         status: status.clone(),
@@ -1464,14 +1582,16 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .manage(state)
         .invoke_handler(tauri::generate_handler![
+            list_game_catalog, game_catalog_entry, create_game_profile,
             get_status,
-            get_lighting, set_lighting, select_lighting,
+            get_lighting, set_lighting, select_lighting, install_stream_deck_action,
             list_profiles,
             load_profile,
             save_profile,
             create_profile,
             delete_profile,
             get_settings,
+            color_palette, save_color_swatch,
             set_settings,
             open_profiles_dir,
             app_version,
@@ -1497,6 +1617,10 @@ fn main() {
             apply_keyboard,
             set_microphone_control,
             set_microphone_lighting,
+            set_razer_lighting,
+            get_app_profiles,
+            save_footswitch,
+            save_app_profiles,
             switch_keyboard_bank,
             pause_regular_keys,
             get_headset,

@@ -8,9 +8,11 @@
 //! ```
 
 pub mod format;
+pub mod game_catalog;
 pub mod lgs;
 pub mod manager;
 pub mod rules;
+pub mod shared;
 pub mod store;
 
 pub use format::{FileDto, ProfileDoc, dto_to_toml, from_dto, from_toml, to_dto, to_toml};

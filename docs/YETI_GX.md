@@ -1,8 +1,12 @@
 # Logitech Yeti GX — first implementation
 
 Known USB model: **046d:0afc**, HID++ 2.0 vendor collection **0xff43**.
-The microphone is not available on the development PC. This implementation is
-ready for a first hardware test; it is not yet verified against the user's mic.
+HAL hardware probing confirmed discovery, gain/mute/Smart Audio Lock readback,
+and one static RGB zone on 2026-11-04. The user confirmed that the blue test
+changed the physical ring: zone ID 0, static effect index 0 (shown as
+"Lighting zone 1" in the app). Audio writes still need user validation.
+Zone ID 1 advertises other effects but no static effect; its physical mapping
+and control remain unverified.
 Yeti X, original Yeti and Yeti Nano are different devices and are not included.
 
 ## Included
@@ -24,7 +28,14 @@ by [yeti-gx-linux](https://github.com/hicham-bouchikhi/yeti-gx-linux). The app
 resolves feature **0x8370** dynamically and uses short HID++ requests for its
 fields. Mute has inverted wire polarity (0 muted, 1 active). Smart Audio Lock
 reads field 2 but writes field 5 with values 6/7. Unsupported fields stay disabled.
-RGB uses the existing generic 0x8071 implementation and needs physical validation.
+RGB uses the existing generic 0x8071 implementation; static ring color is now
+physically validated on HAL. The user also confirmed a red ring test streamed
+through the SignalRGB bridge on 2026-11-04, initially very dim with SignalRGB
+layout brightness at 10%. After raising layout brightness and clearing the test
+override, the user confirmed live ring animation through the bridge and saved-color
+restoration when selecting Use G Nexus. Automatic switching also passed with a
+one-minute idle timeout: ring animation started after idle and the saved color
+returned on mouse activity. Stream-loss fallback still needs physical validation.
 
 Blue VO!CE EQ, noise reduction, de-essing and other voice processing are not
 implemented in this version. Smart Audio Lock is the exposed hardware control;
@@ -57,6 +68,13 @@ unavailable or behaves differently. Other Logitech Yeti USB IDs are listed in
 the diagnostic inventory but are not automatically treated as a GX.
 
 ## Ownership and persistence
+
+Windows exposes separate short (usage `0x0701`) and long (`0x0702`) HID
+collections. The worker pairs them by physical-device container ID and reads
+both: root queries return short replies, while microphone fields and RGB
+information return long replies. Opening only the short collection caused the
+original "connected but controls/zones unavailable" behavior on HAL. The
+read-only probe now also includes each RGB zone's raw capabilities and effects.
 
 The `yeti-gx` worker exclusively owns its HID handle. Audio commands never run on
 the input-engine thread. G HUB blocks writes; starting it releases claimed RGB.

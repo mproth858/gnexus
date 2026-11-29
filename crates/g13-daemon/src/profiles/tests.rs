@@ -343,3 +343,97 @@ fn gamepad_profile_round_trip() {
     assert_eq!(format::from_toml(&out).unwrap(), doc);
     assert!(format::from_toml("name = \"p\"\n[banks.M1]\nG1 = { pad = \"Z\" }\n").is_err());
 }
+#[test]
+fn shared_library_migrates_devices_and_routes_with_no_hardware() {
+    use super::shared::Shared;
+    use crate::razer::{Settings, config::Profile as NagaProfile};
+    let dir = temp_dir("app-profile-library");
+    fs::create_dir_all(&dir).unwrap();
+    let mut naga = Settings::default();
+    let mut game = NagaProfile {id:"game".into(),name:"Game".into(),apps:vec!["play.exe".into()],..Default::default()};
+    game.buttons.insert(64,Some(crate::razer::config::Binding::Special {special:"dpi_shift".into()}));
+    game.links.g13=Some("pad".into());
+    naga.controls.profiles.push(game);
+    let original=serde_json::to_vec(&naga).unwrap();
+    fs::write(dir.join("razer.json"),&original).unwrap();
+    let keyboard=crate::keyboard::KeyboardSettings {active_bank:"M2".into(),brightness:Some(65),..Default::default()};
+    fs::write(dir.join("g915.json"),serde_json::to_vec(&keyboard).unwrap()).unwrap();
+
+    let shared=Shared::open(Some(&dir)).unwrap();
+    assert_eq!(shared.snapshot().controls,naga.controls);
+    assert_eq!(shared.target().id,"default");
+    shared.focus(Some("PLAY.EXE"));
+    assert_eq!(shared.target().id,"game");
+    assert_eq!(shared.devices("game").keyboard,keyboard);
+    assert!(shared.save_device("default",|_|{}).is_err());
+    let mut game_keys=keyboard.clone();
+    game_keys.active_bank="M3".into();
+    for (i,bank) in ["M1","M2","M3"].into_iter().enumerate() {
+        game_keys.banks.entry(bank.into()).or_default().brightness=Some(10+10*i as u8);
+    }
+    shared.save_device("game",|devices|{
+        devices.keyboard=game_keys.clone();
+        devices.yeti.colors=Some([(0,"#00FF55".to_owned())].into());
+        devices.naga.brightness=45;
+    }).unwrap();
+    shared.focus(Some("desktop.exe"));
+    assert_eq!(shared.target().id,"default");
+    assert_eq!(shared.devices("default").keyboard,keyboard);
+
+    let mut catalog=shared.snapshot().controls;
+    let mut copy=catalog.profiles[1].clone();
+    copy.id="copy".into();copy.apps.clear();catalog.profiles.push(copy);
+    catalog.automatic=false;catalog.selected_profile="copy".into();
+    shared.save_controls(&catalog,&[("copy".into(),"game".into())].into(),0).unwrap();
+    assert!(shared.save_controls(&naga.controls,&Default::default(),0).is_err());
+    shared.focus(Some("play.exe"));
+    assert_eq!(shared.target().id,"copy");
+    assert_eq!(shared.devices("copy").keyboard,game_keys);
+    assert_eq!(shared.devices("copy").yeti.colors.unwrap()[&0],"#00FF55");
+    shared.save_device("copy",|d|d.keyboard.brightness=Some(25)).unwrap();
+    let reopened=Shared::open(Some(&dir)).unwrap();
+    assert_eq!(reopened.target().id,"copy");
+    assert_eq!(reopened.devices("copy").keyboard.brightness,Some(25));
+    assert_eq!(reopened.devices("game").keyboard,game_keys);
+    assert_eq!(reopened.devices("game").naga.brightness,45);
+    let exported:shared::Library=serde_json::from_slice(&fs::read(dir.join("app-profiles.json")).unwrap()).unwrap();
+    let old_generation=reopened.target().generation;
+    reopened.save_device("copy",|d|d.keyboard.brightness=Some(99)).unwrap();
+    reopened.restore(exported).unwrap();
+    assert_eq!(reopened.target().id,"copy");
+    assert_ne!(reopened.target().generation,old_generation);
+    assert_eq!(reopened.devices("copy").keyboard.brightness,Some(25));
+    assert_eq!(fs::read(dir.join("razer.json")).unwrap(),original);
+    assert_eq!(reopened.snapshot().controls.profiles[1].buttons,naga.controls.profiles[1].buttons);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn shared_g13_link_tracks_manual_and_auto_switches_and_ignores_app_window() {
+    use super::shared::Shared;
+    let dir=temp_dir("app-profile-g13");
+    let profiles=dir.join("profiles");
+    fs::create_dir_all(&profiles).unwrap();
+    write_profile(&profiles,"pad","Warlock",vec![],"F2");
+    let shared=Shared::open(Some(&dir)).unwrap();
+    let mut catalog=shared.snapshot().controls;
+    let mut game=crate::razer::config::Profile {id:"wow".into(),name:"WOW".into(),apps:vec!["wow.exe".into()],..Default::default()};
+    game.links.g13=Some("pad".into());
+    catalog.profiles.push(game);
+    shared.save_controls(&catalog,&Default::default(),0).unwrap();
+    let watcher=FakeWatcher::default();
+    let mut mgr=ProfileManager::new(ProfileStore::open(&profiles).unwrap(),Some(Box::new(watcher.clone())));
+    mgr.set_self_exe("g-nexus.exe");mgr.use_shared(shared.clone());
+    let (tx,_rx)=channel();let mut engine=Engine::new(Arc::new(RecordingInjector::new()),tx,mgr.initial_profile());
+    watcher.focus("WOW.EXE");mgr.poll_foreground(&mut engine);
+    assert_eq!(mgr.active_id(),"pad");assert_eq!(shared.target().id,"wow");
+    watcher.focus("G-NEXUS.EXE");mgr.poll_foreground(&mut engine);
+    assert_eq!(shared.target().id,"wow");assert_eq!(mgr.active_id(),"pad");
+    watcher.focus("editor.exe");mgr.poll_foreground(&mut engine);
+    assert_eq!(shared.target().id,"default");
+    catalog.automatic=false;catalog.selected_profile="wow".into();
+    shared.save_controls(&catalog,&Default::default(),1).unwrap();
+    mgr.poll_foreground(&mut engine);
+    assert_eq!(shared.target().id,"wow");assert_eq!(mgr.active_id(),"pad");
+    fs::remove_dir_all(dir).unwrap();
+}

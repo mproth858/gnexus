@@ -69,6 +69,8 @@ pub enum Request {
 }
 
 pub struct Runtime {
+    footswitch: Option<(Sender<crate::footswitch::Save>,JoinHandle<()>)>,
+    pub app_profiles: Arc<crate::profiles::shared::Shared>,
     lighting: Option<JoinHandle<()>>,
     shutdown: Arc<AtomicBool>,
     recent: crate::profiles::manager::RecentApps,
@@ -80,6 +82,7 @@ pub struct Runtime {
     headset: Option<(Sender<HeadsetCommand>, JoinHandle<()>)>,
     keyboard: Option<(Sender<crate::keyboard::KeyboardCommand>, JoinHandle<()>)>,
     microphone: Option<(Sender<crate::microphone::Command>, JoinHandle<()>)>,
+    razer: Option<(Sender<crate::razer::Command>, JoinHandle<()>)>,
 }
 
 impl Runtime {
@@ -105,6 +108,8 @@ impl Runtime {
         });
         let mut profiles = ProfileManager::new(open_store(profiles_dir.as_deref()), watcher);
         let recent = profiles.recent_apps();
+        let shared = crate::profiles::shared::Shared::open(profiles_dir.as_deref().and_then(Path::parent))?;
+        profiles.use_shared(shared.clone());
 
         let shutdown = Arc::new(AtomicBool::new(false));
         let lighting = Some(crate::lighting::spawn(profiles_dir.as_ref().and_then(|p| p.parent()).map(Path::to_path_buf), shutdown.clone())
@@ -141,7 +146,7 @@ impl Runtime {
             let publish = move |st| {
                 let _ = to_engine.lock().unwrap().send(Request::Emit(UiEvent::Mouse(Box::new(st))));
             };
-            match MouseWorker::spawn(mouse_rx, publish, shutdown.clone(), injector.clone(), focus.clone()) {
+            match MouseWorker::spawn(mouse_rx, publish, shutdown.clone(), injector.clone(), focus.clone(), shared.clone()) {
                 Ok(h) => Some((mouse_tx, h)),
                 Err(e) => {
                     log::error!("could not start mouse thread: {e}");
@@ -157,7 +162,7 @@ impl Runtime {
             let publish = move |st| {
                 let _ = to_engine.lock().unwrap().send(Request::Emit(UiEvent::Headset(Box::new(st))));
             };
-            match HeadsetWorker::spawn(rx, publish, shutdown.clone(), focus.clone()) {
+            match HeadsetWorker::spawn(rx, publish, shutdown.clone(), focus.clone(), shared.clone()) {
                 Ok(h) => Some((tx, h)),
                 Err(e) => {
                     log::error!("could not start headset thread: {e}");
@@ -171,7 +176,7 @@ impl Runtime {
         let to_engine = req_tx.clone();
         let keyboard = match crate::keyboard::spawn(keyboard_rx, move |st| {
             let _ = to_engine.send(Request::Emit(UiEvent::Keyboard(Box::new(st))));
-        }, shutdown.clone(), injector.clone(), profiles_dir.as_ref().and_then(|p| p.parent()).map(Path::to_path_buf)) {
+        }, shutdown.clone(), injector.clone(), shared.clone()) {
             Ok(h) => Some((keyboard_tx, h)),
             Err(e) => { log::error!("could not start G915 thread: {e}"); None }
         };
@@ -179,10 +184,26 @@ impl Runtime {
         let microphone_events = req_tx.clone();
         let microphone = match crate::microphone::spawn(microphone_rx, move |status| {
             let _ = microphone_events.send(Request::Emit(UiEvent::Microphone(Box::new(status))));
-        }, shutdown.clone(), profiles_dir.as_ref().and_then(|p| p.parent()).map(Path::to_path_buf)) {
+        }, shutdown.clone(), shared.clone()) {
             Ok(handle) => Some((microphone_tx, handle)),
             Err(error) => { log::error!("Could not start Yeti GX worker: {error}"); None }
         };
+        let (razer_tx, razer_rx) = channel();
+        let razer_events = req_tx.clone();
+        let razer = match crate::razer::spawn(razer_rx, move |status| {
+            let _ = razer_events.send(Request::Emit(UiEvent::Razer(Box::new(status))));
+        }, shutdown.clone(), profiles_dir.as_ref().and_then(|p| p.parent()).map(Path::to_path_buf), injector.clone(), shared.clone()) {
+            Ok(handle) => Some((razer_tx, handle)),
+            Err(error) => { log::error!("Could not start Naga lighting worker: {error}"); None }
+        };
+        let (pedal_tx,pedal_rx)=channel();
+        let pedal_events=req_tx.clone();
+        let footswitch=crate::footswitch::spawn(pedal_rx,move |status| {
+            let _=pedal_events.send(Request::Emit(UiEvent::FootSwitch(Box::new(status))));
+        }, shared.clone(), profiles_dir.as_deref().and_then(Path::parent).map(Path::to_owned),shutdown.clone())
+        .map(|h|(pedal_tx,h)).map_err(|e|log::error!("Could not start FS22 worker: {e}")).ok();
+        let app_profiles=shared.clone();
+        let mut last_target=shared.target();
         let engine_shutdown = shutdown.clone();
         let engine_thread = thread::Builder::new()
             .name("g13-engine".into())
@@ -198,6 +219,11 @@ impl Runtime {
                         }
                     }
                     profiles.tick(e);
+                    let target=shared.target();
+                    if !Arc::ptr_eq(&last_target,&target) {
+                        last_target=target;
+                        e.emit(UiEvent::AppProfilesChanged);
+                    }
                     // G13 Studio's own window (and its overlay) does not change the mouse's profile
                     if let Ok(mut f) = engine_focus.lock()
                         && f.as_deref() != profiles.foreground_exe()
@@ -213,7 +239,7 @@ impl Runtime {
             .map_err(|e| format!("could not start engine thread: {e}"))?;
 
         Ok((
-            Self { shutdown, lighting, recent, requests: req_tx, profiles_dir, engine: Some(engine_thread), hid: Some(hid), mouse, headset, keyboard, microphone },
+            Self { footswitch, app_profiles, shutdown, lighting, recent, requests: req_tx, profiles_dir, engine: Some(engine_thread), hid: Some(hid), mouse, headset, keyboard, microphone, razer },
             ui,
         ))
     }
@@ -250,11 +276,18 @@ impl Runtime {
         self.keyboard.as_ref().ok_or("G915 worker is not running")?.0.send(cmd).map_err(|e| e.to_string())
     }
 
+    pub fn footswitch(&self) -> Result<Sender<crate::footswitch::Save>,String> {
+        self.footswitch.as_ref().map(|(tx,_)|tx.clone()).ok_or_else(||"FS22 worker is unavailable".into())
+    }
+
     pub fn microphone(&self, command: crate::microphone::Command) -> Result<(), String> {
         self.microphone.as_ref().ok_or("Yeti GX worker is not running")?.0.send(command).map_err(|e| e.to_string())
     }
 
     /// Flag that stops everything when set (e.g. from a Ctrl+C handler).
+    pub fn razer(&self, app_profile:String, settings: crate::razer::Settings) -> Result<(), String> {
+        self.razer.as_ref().ok_or("Naga worker is unavailable")?.0.send(crate::razer::Command::Lighting(app_profile,settings)).map_err(|e| e.to_string())
+    }
     pub fn shutdown_flag(&self) -> Arc<AtomicBool> {
         self.shutdown.clone()
     }
@@ -280,8 +313,10 @@ impl Runtime {
         if let Some((_, h)) = self.headset.take() {
             let _ = h.join();
         }
+        if let Some((_,h))=self.footswitch.take(){let _=h.join();}
         if let Some((_, h)) = self.keyboard.take() { let _ = h.join(); }
         if let Some((_, h)) = self.microphone.take() { let _ = h.join(); }
+        if let Some((_, h)) = self.razer.take() { let _ = h.join(); }
         if let Some(h) = self.lighting.take() { let _ = h.join(); }
         platform::shutdown();
     }

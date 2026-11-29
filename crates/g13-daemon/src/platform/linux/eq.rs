@@ -28,7 +28,11 @@ pub fn conf_path() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
-    Some(base.join("pipewire").join("filter-chain.conf.d").join("gnexus-eq.conf"))
+    Some(
+        base.join("pipewire")
+            .join("filter-chain.conf.d")
+            .join("gnexus-eq.conf"),
+    )
 }
 
 /// (preamp, gain per band) actually applied: all 0 when the equalizer is off or flat.
@@ -106,20 +110,29 @@ fn installed_target() -> Option<String> {
 }
 
 fn run(cmd: &str, args: &[&str]) -> PlatformResult {
-    let out = Command::new(cmd).args(args).output().map_err(|e| PlatformError::Os(format!("{cmd} : {e}")))?;
+    let out = Command::new(cmd)
+        .args(args)
+        .output()
+        .map_err(|e| PlatformError::Os(format!("{cmd} : {e}")))?;
     if out.status.success() {
         Ok(())
     } else {
-        Err(PlatformError::Os(format!("{cmd} {} : {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim())))
+        Err(PlatformError::Os(format!(
+            "{cmd} {} : {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        )))
     }
 }
 
 fn write(s: &EqSettings, target: &str) -> PlatformResult {
     let path = conf_path().ok_or_else(|| PlatformError::Os("No home directory".into()))?;
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| PlatformError::Os(format!("{} : {e}", dir.display())))?;
+        std::fs::create_dir_all(dir)
+            .map_err(|e| PlatformError::Os(format!("{} : {e}", dir.display())))?;
     }
-    std::fs::write(&path, config(s, target)).map_err(|e| PlatformError::Os(format!("{} : {e}", path.display())))
+    std::fs::write(&path, config(s, target))
+        .map_err(|e| PlatformError::Os(format!("{} : {e}", path.display())))
 }
 
 /// Is the equalizer installed (in front of any output)?
@@ -139,7 +152,8 @@ pub fn install(s: &EqSettings, target: &str) -> PlatformResult {
 /// service: its `[Install]` has `Also=pipewire.socket`, which `disable` would drop too.
 pub fn uninstall() -> PlatformResult {
     if let Some(p) = conf_path().filter(|p| p.exists()) {
-        std::fs::remove_file(&p).map_err(|e| PlatformError::Os(format!("{} : {e}", p.display())))?;
+        std::fs::remove_file(&p)
+            .map_err(|e| PlatformError::Os(format!("{} : {e}", p.display())))?;
     }
     run("systemctl", &["--user", "restart", SERVICE])
 }
@@ -147,14 +161,24 @@ pub fn uninstall() -> PlatformResult {
 /// New settings: applied live to the running filter, and kept for its next start.
 /// Nothing to do when the equalizer is not installed.
 pub fn apply(s: &EqSettings) -> PlatformResult {
-    let Some(target) = installed_target() else { return Ok(()) };
+    let Some(target) = installed_target() else {
+        return Ok(());
+    };
     write(s, &target)?;
     let (pre, g) = gains(s);
     let mut params = format!("\"pre:Gain\" {pre:.1}");
     for (i, gain) in g.iter().enumerate() {
         params += &format!(" \"b{}:Gain\" {gain:.1}", i + 1);
     }
-    run("pw-cli", &["set-param", NODE, "Props", &format!("{{ params = [ {params} ] }}")])
+    run(
+        "pw-cli",
+        &[
+            "set-param",
+            NODE,
+            "Props",
+            &format!("{{ params = [ {params} ] }}"),
+        ],
+    )
 }
 
 #[cfg(test)]
@@ -167,12 +191,20 @@ mod tests {
         s.bands[5].1 = 6.0; // 1 kHz
         s.bands[0].1 = -3.0;
         let c = config(&s, "alsa_output.usb-Logitech_PRO_X");
-        assert!(c.contains("name = pre label = bq_highshelf control = { Freq = 0.0 Q = 1.0 Gain = -6.0 }"));
-        assert!(c.contains("name = b6 label = bq_peaking control = { Freq = 1000.0 Q = 1.410 Gain = 6.0 }"));
-        assert!(c.contains("name = b1 label = bq_peaking control = { Freq = 32.0 Q = 1.410 Gain = -3.0 }"));
+        assert!(c.contains(
+            "name = pre label = bq_highshelf control = { Freq = 0.0 Q = 1.0 Gain = -6.0 }"
+        ));
+        assert!(c.contains(
+            "name = b6 label = bq_peaking control = { Freq = 1000.0 Q = 1.410 Gain = 6.0 }"
+        ));
+        assert!(c.contains(
+            "name = b1 label = bq_peaking control = { Freq = 32.0 Q = 1.410 Gain = -3.0 }"
+        ));
         assert!(c.contains("{ output = \"pre:Out\" input = \"b1:In\" }"));
         assert!(c.contains("{ output = \"b9:Out\" input = \"b10:In\" }"));
-        assert!(c.contains("filter.smart.target = { node.name = \"alsa_output.usb-Logitech_PRO_X\" }"));
+        assert!(
+            c.contains("filter.smart.target = { node.name = \"alsa_output.usb-Logitech_PRO_X\" }")
+        );
     }
 
     #[test]

@@ -35,7 +35,10 @@ impl RecordingInjector {
 
     /// Recorder that also logs each event (dry-run mode).
     pub fn logging() -> Self {
-        Self { events: Mutex::new(Vec::new()), log: true }
+        Self {
+            events: Mutex::new(Vec::new()),
+            log: true,
+        }
     }
 
     /// Take and clear the recorded events.

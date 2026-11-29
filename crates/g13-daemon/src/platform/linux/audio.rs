@@ -33,15 +33,22 @@ struct Sink {
 
 impl Sink {
     fn prop(&self, key: &str) -> Option<&str> {
-        self.properties.get(key).and_then(|v| v.as_str()).filter(|s| *s != "(null)")
+        self.properties
+            .get(key)
+            .and_then(|v| v.as_str())
+            .filter(|s| *s != "(null)")
     }
 
     /// The names the device goes by (for matching and display).
     fn names(&self) -> impl Iterator<Item = &str> {
-        [self.prop("device.description"), self.prop("node.nick"), self.prop("device.product.name")]
-            .into_iter()
-            .chain([self.description.as_deref().filter(|s| *s != "(null)")])
-            .flatten()
+        [
+            self.prop("device.description"),
+            self.prop("node.nick"),
+            self.prop("device.product.name"),
+        ]
+        .into_iter()
+        .chain([self.description.as_deref().filter(|s| *s != "(null)")])
+        .flatten()
     }
 
     fn matches(&self, name: &str) -> bool {
@@ -53,7 +60,13 @@ impl Sink {
     fn percent(&self) -> u8 {
         self.volume
             .values()
-            .filter_map(|c| c.value_percent.trim_end_matches('%').trim().parse::<u32>().ok())
+            .filter_map(|c| {
+                c.value_percent
+                    .trim_end_matches('%')
+                    .trim()
+                    .parse::<u32>()
+                    .ok()
+            })
             .max()
             .unwrap_or(0)
             .min(100) as u8
@@ -66,7 +79,11 @@ fn pactl(args: &[&str]) -> PlatformResult<Vec<u8>> {
         .output()
         .map_err(|e| PlatformError::Os(format!("pactl : {e} (installez pipewire-pulse)")))?;
     if !out.status.success() {
-        return Err(PlatformError::Os(format!("pactl {} : {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim())));
+        return Err(PlatformError::Os(format!(
+            "pactl {} : {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
     }
     Ok(out.stdout)
 }
@@ -96,7 +113,8 @@ pub fn output_volume(name: &str) -> PlatformResult<Option<OutputVolume>> {
 
 /// Set the volume (0..100) and / or the mute of that device.
 pub fn set_output_volume(name: &str, volume: Option<u8>, mute: Option<bool>) -> PlatformResult {
-    let sink = find(name)?.ok_or_else(|| PlatformError::Os(format!("Audio output '{name}' not found")))?;
+    let sink =
+        find(name)?.ok_or_else(|| PlatformError::Os(format!("Audio output '{name}' not found")))?;
     if let Some(v) = volume {
         pactl(&["set-sink-volume", &sink.name, &format!("{}%", v.min(100))])?;
     }

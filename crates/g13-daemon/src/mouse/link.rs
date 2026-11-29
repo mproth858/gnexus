@@ -18,6 +18,9 @@ const PROBE_TIMEOUT: Duration = Duration::from_millis(120);
 /// One HID++ device: the open collection + its device index.
 pub struct Link {
     pub dev: HidDevice,
+    /// Separate long-report collection on Windows audio devices. Both handles
+    /// belong to this link's worker; other devices keep their single handle.
+    pub long_report: Option<HidDevice>,
     pub index: u8,
     pub timeout: Duration,
     /// HID++ software id of our requests (tools use another one than G13 Studio).
@@ -46,16 +49,15 @@ impl Link {
     }
 
     fn exchange(&self, req: &Request, bytes: &[u8]) -> Result<[u8; 16], String> {
-        self.dev.write(bytes).map_err(|e| format!("Write failed: {e}"))?;
+        let writer = if bytes[0] == logi_hidpp::REPORT_LONG { self.long_report.as_ref().unwrap_or(&self.dev) } else { &self.dev };
+        writer.write(bytes).map_err(|e| format!("Write failed: {e}"))?;
         let deadline = Instant::now() + self.timeout;
-        let mut buf = [0u8; 64];
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return Err("No response".into());
             }
-            let n = self.dev.read_timeout(&mut buf, left.as_millis().max(1) as i32).map_err(|e| format!("Read failed: {e}"))?;
-            let Some(msg) = (n > 0).then(|| Message::parse(&buf[..n])).flatten() else { continue };
+            let Some(msg) = self.read_report(left)? else { continue };
             self.keep_event(&msg);
             if !req.matches(&msg) {
                 continue;
@@ -67,6 +69,13 @@ impl Link {
                 Message::Other { .. } => continue,
             };
         }
+    }
+
+    fn read_report(&self, wait: Duration) -> Result<Option<Message>, String> {
+        read_reports(wait, self.long_report.is_some(), |long, buf, timeout| {
+            let reader = if long { self.long_report.as_ref().unwrap() } else { &self.dev };
+            reader.read_timeout(buf, timeout).map_err(|e| format!("Read failed: {e}"))
+        })
     }
 
     fn keep_event(&self, msg: &Message) {
@@ -85,9 +94,7 @@ impl Link {
         if let Some(e) = self.events.borrow_mut().pop_front() {
             return Some(e);
         }
-        let mut buf = [0u8; 64];
-        let n = self.dev.read_timeout(&mut buf, wait.as_millis().max(1) as i32).ok()?;
-        let msg = (n > 0).then(|| Message::parse(&buf[..n])).flatten()?;
+        let msg = self.read_report(wait).ok()??;
         self.keep_event(&msg);
         self.events.borrow_mut().pop_front()
     }
@@ -143,6 +150,26 @@ impl Link {
     }
 }
 
+/// A short request may receive a long reply (and vice versa). Poll both
+/// collections within one deadline, keeping the single-collection path intact.
+fn read_reports(wait: Duration, split: bool, mut read: impl FnMut(bool, &mut [u8], i32) -> Result<usize, String>) -> Result<Option<Message>, String> {
+    // event(Duration::ZERO) drains mouse input after the first notification;
+    // preserve its original minimum one-millisecond read.
+    let deadline = Instant::now() + wait.max(Duration::from_millis(1));
+    let mut buf = [0; 64];
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() { return Ok(None); }
+        let n = read(false, &mut buf, if split { 0 } else { left.as_millis().max(1) as i32 })?;
+        if n > 0 { return Ok(Message::parse(&buf[..n])); }
+        if !split { return Ok(None); }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() { return Ok(None); }
+        let n = read(true, &mut buf, left.as_millis().clamp(1, 5) as i32)?;
+        if n > 0 { return Ok(Message::parse(&buf[..n])); }
+    }
+}
+
 /// A mouse found on a receiver or a cable.
 pub struct Mouse {
     pub link: Link,
@@ -159,7 +186,7 @@ pub fn find_mice(api: &HidApi) -> Vec<Mouse> {
         }
         let Ok(mut dev) = info.open_device(api) else { continue };
         for index in [DIRECT, 1, 2, 3, 4, 5, 6] {
-            let mut link = Link { dev, index, timeout: PROBE_TIMEOUT, sw_id: logi_hidpp::SW_ID, events: RefCell::default() };
+            let mut link = Link { dev, long_report: None, index, timeout: PROBE_TIMEOUT, sw_id: logi_hidpp::SW_ID, events: RefCell::default() };
             let is_mouse = link.call(0, 1, &[0, 0, 0x5A]).is_ok_and(|d| d[0] >= 2) && {
                 link.timeout = TIMEOUT;
                 // Gaming keyboards also expose onboard profiles (e.g. G915).
@@ -174,4 +201,57 @@ pub fn find_mice(api: &HidApi) -> Vec<Mouse> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod report_tests {
+    use super::*;
+
+    #[test]
+    fn short_microphone_query_reads_its_long_reply_from_the_other_collection() {
+        // HAL capture: gain request 10 ff 0d 2b 00 01 00; reply on usage 0702.
+        let request = Request::new(DIRECT, 13, 2, &[0, 1]).with_sw_id(11);
+        let mut reads = Vec::new();
+        let message = read_reports(Duration::from_millis(50), true, |long, buf, timeout| {
+            reads.push(long);
+            if !long { assert_eq!(timeout, 0); return Ok(0); }
+            assert!((1..=5).contains(&timeout));
+            buf[..8].copy_from_slice(&[0x11, 0xff, 13, 0x2b, 0, 1, 1, 58]);
+            Ok(20)
+        }).unwrap().unwrap();
+        assert_eq!(reads, [false, true]);
+        assert!(request.matches(&message));
+        let Message::Reply { data, .. } = message else { panic!("not a reply") };
+        assert_eq!(crate::microphone::protocol::value(&data, 1), Ok(58));
+    }
+
+    #[test]
+    fn split_transport_polls_short_again_after_long_has_no_reply() {
+        let mut reads = Vec::new();
+        let message = read_reports(Duration::from_millis(50), true, |long, buf, _| {
+            reads.push(long);
+            if reads.len() < 3 { return Ok(0); }
+            assert!(!long);
+            buf[..7].copy_from_slice(&[0x10, 0xff, 0, 0x1b, 4, 2, 0x5a]);
+            Ok(7)
+        }).unwrap().unwrap();
+        assert_eq!(reads, [false, true, false]);
+        assert!(Request::new(DIRECT, 0, 1, &[0, 0, 0x5a]).with_sw_id(11).matches(&message));
+    }
+
+    #[test]
+    fn single_collection_preserves_blocking_read_and_reports_disconnects() {
+        let mut reads = 0;
+        assert!(read_reports(Duration::from_millis(50), false, |long, _, timeout| {
+            assert!(!long); assert!(timeout > 0); reads += 1; Ok(0)
+        }).unwrap().is_none());
+        assert_eq!(reads, 1);
+        assert!(read_reports(Duration::ZERO, false, |long, _, timeout| {
+            assert!(!long); assert_eq!(timeout, 1); reads += 1; Ok(0)
+        }).unwrap().is_none());
+        assert_eq!(reads, 2);
+        assert_eq!(read_reports(Duration::from_millis(50), true, |long, _, _| {
+            if long { Err("disconnected".into()) } else { Ok(0) }
+        }), Err("disconnected".into()));
+    }
 }

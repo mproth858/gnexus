@@ -13,6 +13,7 @@
 //! ```
 
 pub mod device;
+pub mod footswitch;
 pub mod engine;
 pub mod headset;
 pub mod keycode;
@@ -20,6 +21,7 @@ pub mod lcd;
 pub mod mouse;
 pub mod keyboard;
 pub mod microphone;
+pub mod razer;
 pub mod lighting;
 pub mod remap;
 pub mod platform;

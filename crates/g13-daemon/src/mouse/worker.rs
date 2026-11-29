@@ -146,6 +146,7 @@ pub struct MouseWorker {
     ghub: GhubWatch,
     injector: Arc<dyn InputInjector>,
     focus: Focus,
+    shared: Arc<crate::profiles::shared::Shared>,
     cfg: HostFile,
     /// "Tester partout" (not saved: G13 Studio starts without it).
     pinned: Option<usize>,
@@ -158,6 +159,7 @@ impl MouseWorker {
         shutdown: Arc<AtomicBool>,
         injector: Arc<dyn InputInjector>,
         focus: Focus,
+        shared: Arc<crate::profiles::shared::Shared>,
     ) -> std::io::Result<JoinHandle<()>> {
         let mut w = Self {
             commands,
@@ -165,7 +167,7 @@ impl MouseWorker {
             shutdown,
             ghub: GhubWatch::new(),
             injector,
-            focus,
+            focus, shared,
             cfg: HostFile::load(),
             pinned: None,
         };
@@ -264,6 +266,12 @@ impl MouseWorker {
         st
     }
 
+    fn linked_profile(&self) -> Option<usize> {
+        let t=self.shared.target();
+        t.linked_index(t.links.mouse.as_ref(),self.cfg.profiles.iter().map(|p|(p.name.as_str(),p.apps.as_slice())))
+            .or(self.pinned).or_else(||t.manual.then_some(self.cfg.default))
+    }
+
     fn focus_exe(&self) -> Option<String> {
         self.focus.lock().ok().and_then(|f| f.clone())
     }
@@ -332,7 +340,7 @@ impl MouseWorker {
         s.backup_once();
         if self.cfg.host && !self.cfg.profiles.is_empty() {
             let exe = self.focus_exe();
-            let choice = (self.cfg.default, self.pinned);
+            let choice = (self.cfg.default, self.linked_profile());
             if let Err(e) = s.enter_host(&self.cfg.profiles, exe, self.injector.clone(), choice) {
                 log::warn!("mouse: real time: {e}");
             }
@@ -424,7 +432,7 @@ impl MouseWorker {
                                 });
                             }
                             let exe = self.focus_exe();
-                            let choice = (self.cfg.default, self.pinned);
+                            let choice = (self.cfg.default, self.linked_profile());
                             s.enter_host(&self.cfg.profiles, exe, self.injector.clone(), choice)
                                 .map(|()| "Real time: G Nexus controls the mouse".to_string())
                         } else {
@@ -463,7 +471,7 @@ impl MouseWorker {
                                 MouseCommand::SaveSoft { index: Some(i), .. } => Some(*i),
                                 _ => None,
                             };
-                            s.set_choice(self.cfg.default, self.pinned);
+                            s.set_choice(self.cfg.default, self.linked_profile());
                             s.soft_changed(&*self.injector, &self.cfg.profiles, edited, removed);
                         }
                         status = self.status(&mut s, status.ghub_running);
@@ -537,6 +545,7 @@ impl MouseWorker {
             if s.host.is_some() && now >= focus_at {
                 focus_at = now + FOCUS_EVERY;
                 let exe = self.focus_exe();
+                s.set_choice(self.cfg.default, self.linked_profile());
                 if s.focus_changed(&*self.injector, &self.cfg.profiles, exe) {
                     status = self.status(&mut s, status.ghub_running);
                     changed = true;
@@ -957,9 +966,6 @@ impl Session {
     /// The foreground application changed: its profile (true if another one is used now).
     fn focus_changed(&mut self, inj: &dyn InputInjector, profiles: &[SoftProfile], exe: Option<String>) -> bool {
         let Some(h) = self.host.as_mut() else { return false };
-        if h.exe == exe {
-            return false;
-        }
         h.exe = exe;
         let want = host::choose(profiles, h.exe.as_deref(), h.default, h.pinned);
         if want == h.active {

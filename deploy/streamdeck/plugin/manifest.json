@@ -1,0 +1,29 @@
+{
+  "$schema": "https://schemas.elgato.com/streamdeck/plugins/manifest.json",
+  "UUID": "org.gnexus.lighting",
+  "Name": "G Nexus",
+  "Author": "G Nexus",
+  "Category": "G Nexus",
+  "CategoryIcon": "images/lighting",
+  "Description": "Switch the lighting source in G Nexus and see the current selection on your key.",
+  "Version": "1.0.0.0",
+  "SDKVersion": 2,
+  "Software": { "MinimumVersion": "7.1" },
+  "OS": [{ "Platform": "windows", "MinimumVersion": "10" }],
+  "Nodejs": { "Version": "24" },
+  "CodePath": "bin/plugin.mjs",
+  "Icon": "images/plugin",
+  "Actions": [{
+    "UUID": "org.gnexus.lighting.toggle",
+    "Name": "Toggle Lighting",
+    "Tooltip": "Switch between G Nexus colors and SignalRGB.",
+    "Icon": "images/lighting",
+    "Controllers": ["Keypad"],
+    "SupportedInMultiActions": false,
+    "DisableAutomaticStates": true,
+    "States": [
+      { "Image": "images/nexus", "TitleAlignment": "bottom", "FontSize": 11 },
+      { "Image": "images/signal", "TitleAlignment": "bottom", "FontSize": 11 }
+    ]
+  }]
+}

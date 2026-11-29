@@ -1,7 +1,7 @@
 //! Yeti GX (046d:0afc): a dedicated HID owner, with readback after every control
 //! write. Audio settings are never restored automatically (especially unmute).
 pub mod protocol;
-use std::{collections::BTreeMap, path::PathBuf, sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc::Receiver}, thread::{self, JoinHandle}, time::{Duration, Instant}};
+use std::{collections::BTreeMap, sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc::Receiver}, thread::{self, JoinHandle}, time::{Duration, Instant}};
 use hidapi::HidApi;
 use serde::{Deserialize, Serialize};
 use logi_hidpp::{DIRECT, features as f};
@@ -28,6 +28,7 @@ impl Settings {
 pub struct Zone { pub id: u8, pub static_effect: u8 }
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Status {
+    pub app_profile: String,
     pub present: bool,
     pub connected: bool,
     pub name: String,
@@ -44,7 +45,7 @@ pub struct Status {
     pub error: bool,
     pub revision: u64,
 }
-pub enum Command { Control(protocol::Control), Lighting(Settings) }
+pub enum Command { Control(protocol::Control), Lighting(String, Settings) }
 
 struct Device { link: Link, control: Option<u8>, rgb: Option<u8>, claimed: bool, status: Status }
 fn feature(link: &Link, id: u16) -> Option<u8> {
@@ -53,7 +54,8 @@ fn feature(link: &Link, id: u16) -> Option<u8> {
 fn find(api: &HidApi, sw_id: u8) -> Option<Device> {
     for info in api.device_list().filter(|i| i.vendor_id() == 0x046d && i.product_id() == PRODUCT_ID && i.usage_page() == 0xff43) {
         let Ok(dev) = info.open_device(api) else { continue };
-        let link = Link { dev, index: DIRECT, timeout: Duration::from_millis(350), sw_id, events: Default::default() };
+        let Ok(long_report) = platform::microphone_long_report(api, info, &dev) else { continue };
+        let link = Link { dev, long_report, index: DIRECT, timeout: Duration::from_millis(350), sw_id, events: Default::default() };
         if !link.call_short(0, 1, &[0, 0, 0x5a]).is_ok_and(|data| data[0] >= 2 && data[2] == 0x5a) { continue; }
         let control = feature(&link, protocol::FEATURE);
         let rgb = feature(&link, f::RGB_EFFECTS);
@@ -163,6 +165,7 @@ pub fn probe() -> Result<serde_json::Value, String> {
     let mut features = Vec::new();
     let mut fields = Vec::new();
     let mut rgb_info = None;
+    let mut rgb_zones = Vec::new();
     let mut status = if let Some(device) = find(&api, 11) {
         if let Some(index) = feature(&device.link, f::FEATURE_SET)
             && let Ok(info) = device.link.call_short(index, 0, &[]) {
@@ -179,22 +182,36 @@ pub fn probe() -> Result<serde_json::Value, String> {
                 fields.push(serde_json::json!({"field":field,"reply":result.as_ref().ok(),"error":result.err()}));
             }
         }
-        if let Some(index) = device.rgb { rgb_info = device.link.call(index, 0, &[0xff, 0xff, 0]).ok(); }
+        if let Some(index) = device.rgb {
+            rgb_info = device.link.call(index, 0, &[0xff, 0xff, 0]).ok();
+            if let Some(info) = rgb_info {
+                for zone in 0..info[2].min(8) {
+                    let info = device.link.call(index, 0, &[zone, 0xff, 0]);
+                    let mut effects = Vec::new();
+                    if let Ok(data) = &info {
+                        for effect in 0..data[4].min(32) {
+                            effects.push(serde_json::json!({"index":effect,"reply":device.link.call(index, 0, &[zone, effect, 0])}));
+                        }
+                    }
+                    rgb_zones.push(serde_json::json!({"zone":zone,"info":info,"effects":effects}));
+                }
+            }
+        }
         device.status
     } else { offline(&api, &Settings::default()) };
     input(&mut status);
-    Ok(serde_json::json!({"usb_id":"046d:0afc","interfaces":interfaces,"features":features,"microphone_fields":fields,"rgb_info":rgb_info,"status":status}))
+    Ok(serde_json::json!({"usb_id":"046d:0afc","interfaces":interfaces,"features":features,"microphone_fields":fields,"rgb_info":rgb_info,"rgb_zones":rgb_zones,"status":status}))
 }
 
-pub fn spawn(commands: Receiver<Command>, publish: impl Fn(Status) + Send + 'static, shutdown: Arc<AtomicBool>, config: Option<PathBuf>) -> std::io::Result<JoinHandle<()>> {
+pub fn spawn(commands: Receiver<Command>, publish: impl Fn(Status) + Send + 'static, shutdown: Arc<AtomicBool>, shared: Arc<crate::profiles::shared::Shared>) -> std::io::Result<JoinHandle<()>> {
     thread::Builder::new().name("yeti-gx".into()).spawn(move || {
-        let path = config.map(|dir| dir.join("microphone.json"));
-        let mut settings: Settings = path.as_ref().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok())
-            .filter(|s: &Settings| s.validate().is_ok()).unwrap_or_default();
         let Ok(mut api) = HidApi::new() else { return };
         while !shutdown.load(Ordering::Relaxed) {
+            let mut target=shared.target();
+            let mut settings=shared.devices(&target.id).yeti;
             let _ = api.refresh_devices();
             if let Some(mut device) = find(&api, 12) {
+                device.status.app_profile=target.id.clone();
                 device.status.settings = settings.clone();
                 if settings.colors.is_some() && !crate::mouse::worker::GhubWatch::new().running()
                     && let Err(error) = device.lighting(&settings) {
@@ -205,16 +222,28 @@ pub fn spawn(commands: Receiver<Command>, publish: impl Fn(Status) + Send + 'sta
                 let mut refresh = Instant::now() - Duration::from_secs(1);
                 let mut health = Instant::now();
                 while !shutdown.load(Ordering::Relaxed) {
+                    let active=shared.target();
+                    if active.id!=target.id || active.generation!=target.generation {
+                        target=active;settings=shared.devices(&target.id).yeti;
+                        device.status.settings=settings.clone();
+                        device.status.app_profile=target.id.clone();
+                        // Let the existing bridge restore path apply the new saved colors.
+                        bridge=true;
+                    }
                     while let Ok(command) = commands.try_recv() {
+                        if let Command::Lighting(id,_) = &command && (id!=&target.id || id!=&shared.target().id) {
+                            let mut rejected=device.status.clone();
+                            rejected.error=true;
+                            rejected.message=Some("Return to the app profile you were editing before saving.".into());
+                            device.status.revision+=1;rejected.revision=device.status.revision;
+                            publish(rejected);
+                            continue;
+                        }
                         let result = if crate::mouse::worker::GhubWatch::new().running() { Err("Close G HUB before changing Yeti GX settings".into()) }
                         else { match command {
                             Command::Control(control) => device.control(control),
-                            Command::Lighting(next) => device.lighting(&next).and_then(|()| {
-                                let path = path.as_ref().ok_or("No configuration directory")?;
-                                if let Some(parent) = path.parent() { std::fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
-                                let temp = path.with_extension("json.tmp");
-                                std::fs::write(&temp, serde_json::to_vec_pretty(&next).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-                                std::fs::rename(temp, path).map_err(|e| e.to_string())?;
+                            Command::Lighting(_,next) => device.lighting(&next).and_then(|()| {
+                                shared.save_device(&target.id,|devices|devices.yeti=next.clone())?;
                                 settings = next; device.status.settings = settings.clone(); Ok(())
                             }),
                         }};
@@ -253,7 +282,7 @@ pub fn spawn(commands: Receiver<Command>, publish: impl Fn(Status) + Send + 'sta
                 }
                 device.release();
             }
-            let mut status = offline(&api, &settings); input(&mut status); publish(status);
+            let mut status = offline(&api, &settings); status.app_profile=target.id.clone(); input(&mut status); publish(status);
             while commands.try_recv().is_ok() {} // never replay stale writes on reconnect
             for _ in 0..15 { if shutdown.load(Ordering::Relaxed) { return; } thread::sleep(Duration::from_millis(100)); }
         }

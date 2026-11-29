@@ -85,7 +85,12 @@ mod tests {
     fn vigem_plug_update_unplug() {
         available().unwrap();
         let pad = VigemPad::default();
-        pad.update(&GamepadState { left_y: 32767, buttons: 0x1000, ..GamepadState::default() }).unwrap();
+        pad.update(&GamepadState {
+            left_y: 32767,
+            buttons: 0x1000,
+            ..GamepadState::default()
+        })
+        .unwrap();
         std::thread::sleep(std::time::Duration::from_secs(4));
         pad.update(&GamepadState::default()).unwrap();
         pad.unplug().unwrap();

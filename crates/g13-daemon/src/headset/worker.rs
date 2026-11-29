@@ -90,6 +90,7 @@ pub struct HeadsetWorker {
     publish: Box<dyn Fn(HeadsetStatus) + Send>,
     shutdown: Arc<AtomicBool>,
     focus: crate::mouse::Focus,
+    shared: Arc<crate::profiles::shared::Shared>,
     eq: EqState,
 }
 
@@ -99,6 +100,7 @@ impl HeadsetWorker {
         publish: impl Fn(HeadsetStatus) + Send + 'static,
         shutdown: Arc<AtomicBool>,
         focus: crate::mouse::Focus,
+        shared: Arc<crate::profiles::shared::Shared>,
     ) -> std::io::Result<JoinHandle<()>> {
         let profiles = super::eq::EqProfiles::load();
         let active = profiles.default;
@@ -106,7 +108,7 @@ impl HeadsetWorker {
             commands,
             publish: Box::new(publish),
             shutdown,
-            focus,
+            focus, shared,
             eq: EqState { profiles, pinned: None, active, exe: None },
         };
         thread::Builder::new().name("headset".into()).spawn(move || w.run())
@@ -231,8 +233,15 @@ impl HeadsetWorker {
     }
 
     /// The profile the rules give (tested everywhere, application, default) applied.
+    fn chosen(&self) -> usize {
+        let t=self.shared.target();
+        let ps=&self.eq.profiles.profiles;
+        let linked=t.linked_index(t.links.headset.as_ref(),ps.iter().map(|p|(p.name.as_str(),p.apps.as_slice())));
+        self.eq.profiles.choose(self.eq.exe.as_deref(),linked.or(self.eq.pinned).or_else(||t.manual.then_some(self.eq.profiles.default)))
+    }
+
     fn apply_chosen(&mut self, st: &mut HeadsetStatus) {
-        let i = self.eq.profiles.choose(self.eq.exe.as_deref(), self.eq.pinned);
+        let i = self.chosen();
         self.apply_eq(i, st);
     }
 
@@ -297,6 +306,7 @@ impl HeadsetWorker {
         let mut status = Self::read(&mut h);
         self.apply_chosen(&mut status);
         (self.publish)(status.clone());
+        let mut last_target=self.shared.target();
         let mut focus_at = Instant::now() + FOCUS_EVERY;
         let (mut online_at, mut battery_at) = (Instant::now() + ONLINE_EVERY, Instant::now() + BATTERY_EVERY);
         let mut volume_at = Instant::now() + VOLUME_EVERY;
@@ -406,7 +416,9 @@ impl HeadsetWorker {
             if now >= focus_at {
                 focus_at = now + FOCUS_EVERY;
                 let exe = self.focus.lock().ok().and_then(|f| f.clone());
-                if exe != self.eq.exe {
+                let target=self.shared.target();
+                if exe != self.eq.exe || *last_target!=*target {
+                    last_target=target;
                     self.eq.exe = exe;
                     let before = self.eq.active;
                     self.apply_chosen(&mut status);

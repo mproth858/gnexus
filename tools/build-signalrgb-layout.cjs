@@ -23,9 +23,10 @@ const layouts = {
     g13:{name:'G Nexus · G13',size:[1,1],leds:[{id:0,name:'Backlight',position:[0,0]}]},
     g915:{name:'G Nexus · G915',size:[102,34],leds:keys},
     mouse:{name:'G Nexus · G502 X PLUS',size:[9,4],leds:Array.from({length:8},(_,id)=>({id,name:`LED ${id+1}`,position:[id,2]}))},
+    razer:{name:'G Nexus · Naga V2 Pro',size:[3,3],leds:[{id:4,name:'Logo',position:[1,2]},{id:5,name:'Side panel',position:[0,1]}]},
     microphone:{name:'G Nexus · Yeti GX',size:[4,2],leds:[{id:0,name:'Zone 1',position:[0,0]},{id:1,name:'Zone 2',position:[3,0]}]},
 };
 if (keys.some(key => key.id === undefined) || new Set(keys.map(key=>key.id)).size !== keys.length) throw Error('Invalid G915 bridge LED map');
 const target = path.join(root,'deploy/signalrgb/GNexus.js');
 fs.writeFileSync(target,fs.readFileSync(target,'utf8').replace(/\/\* GENERATED_LAYOUT \*\/ [^\n]+/, '/* GENERATED_LAYOUT */ ' + JSON.stringify(layouts) + ';'));
-console.log(`Generated ${keys.length} G915 LED positions and 3 other lighting devices.`);
+console.log(`Generated ${keys.length} G915 LED positions and 4 other lighting devices.`);

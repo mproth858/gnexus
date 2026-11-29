@@ -9,7 +9,7 @@ pub const COMMAND_PORT: u16 = 19739;
 const FRESH: Duration = Duration::from_secs(2);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Device { G13, G915, Mouse, Microphone }
+pub enum Device { G13, G915, Mouse, Microphone, Razer }
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode { #[default] Auto, Signalrgb, Nexus }
@@ -19,11 +19,16 @@ pub fn parse_mode(value: &str) -> Result<Mode, String> {
 }
 /// Early CLI path: never starts a second HID runtime or opens the main window.
 pub fn remote_select(mode: Mode) -> Result<(), String> {
+    remote_command(match mode { Mode::Auto => "auto", Mode::Signalrgb => "signalrgb", Mode::Nexus => "nexus" })
+}
+pub fn remote_command(word: &str) -> Result<(), String> {
+    if word != "toggle" {
+        parse_mode(word).map_err(|_| "Choose auto, nexus, signalrgb or toggle".to_string())?;
+    }
     let mut stream = std::net::TcpStream::connect_timeout(&std::net::SocketAddr::from(([127,0,0,1], COMMAND_PORT)), Duration::from_secs(1))
         .map_err(|_| "G Nexus is not running or its lighting command service is unavailable".to_string())?;
     stream.set_read_timeout(Some(Duration::from_secs(2))).map_err(|e| e.to_string())?;
     stream.set_write_timeout(Some(Duration::from_secs(2))).map_err(|e| e.to_string())?;
-    let word = match mode { Mode::Auto => "auto", Mode::Signalrgb => "signalrgb", Mode::Nexus => "nexus" };
     stream.write_all(format!("GNEXUS-LIGHTING/1 {word}\n").as_bytes()).map_err(|e| e.to_string())?;
     let mut reply = String::new(); stream.take(1024).read_to_string(&mut reply).map_err(|e| e.to_string())?;
     if reply == "OK\n" { Ok(()) } else { Err(reply.trim().to_string()) }
@@ -63,6 +68,28 @@ fn requested(state: &State) -> bool {
         Mode::Auto => state.idle.is_some_and(|idle| idle >= Duration::from_secs(u64::from(state.settings.idle_minutes) * 60)) }
 }
 impl Hub {
+    fn command(&self, line: &str) -> Result<String, String> {
+        let word = line.strip_prefix("GNEXUS-LIGHTING/1 ").ok_or("Invalid lighting command")?;
+        if matches!(word, "status" | "toggle") {
+            let mut state = self.state.lock().unwrap();
+            let streaming = state.frames.iter().any(|(device, frame)|
+                state.settings.devices.contains(device) && frame.received.elapsed() < FRESH);
+            if word == "status" {
+                return Ok(serde_json::json!({
+                    "mode": state.mode, "enabled": state.settings.enabled,
+                    "signal_requested": requested(&state), "streaming": streaming
+                }).to_string());
+            }
+            if !state.settings.enabled { return Err("Enable the SignalRGB bridge in Settings first".into()); }
+            // In Auto, switch away from the source supplying colors now. In
+            // manual mode, alternate selections even if SignalRGB has closed.
+            let switch_to_nexus = state.mode == Mode::Signalrgb || (requested(&state) && streaming);
+            state.mode = if switch_to_nexus { Mode::Nexus } else { Mode::Signalrgb };
+        } else {
+            self.select(parse_mode(word)?)?;
+        }
+        Ok("OK".into())
+    }
     pub fn configure(&self, settings: Settings) -> Result<(), String> {
         settings.validate()?;
         let mut state = self.state.lock().unwrap();
@@ -134,11 +161,14 @@ pub fn spawn(config: Option<PathBuf>, shutdown: Arc<AtomicBool>) -> std::io::Res
                 let _ = client.set_read_timeout(Some(Duration::from_millis(100)));
                 let _ = client.set_write_timeout(Some(Duration::from_millis(100)));
                 let mut line = Vec::new();
+                let mut complete = false;
                 for _ in 0..64 { let mut byte = [0]; if client.read_exact(&mut byte).is_err() { break; }
-                    if byte[0] == b'\n' { break; } line.push(byte[0]); }
-                let result = std::str::from_utf8(&line).ok().and_then(|s| s.strip_prefix("GNEXUS-LIGHTING/1 "))
-                    .ok_or_else(|| "Invalid lighting command".to_string()).and_then(parse_mode).and_then(|m| hub().select(m));
-                let _ = client.write_all(result.err().map_or("OK\n".into(), |e| format!("{e}\n")).as_bytes());
+                    if byte[0] == b'\n' { complete = true; break; } line.push(byte[0]); }
+                let reply = if complete {
+                    std::str::from_utf8(&line).map_err(|_| "Invalid lighting command".to_string())
+                        .and_then(|s| hub().command(s)).unwrap_or_else(|error| error)
+                } else { "Incomplete lighting command".into() };
+                let _ = writeln!(client, "{reply}");
             }}
             let enabled = {
                 let mut state = hub().state.lock().unwrap();
@@ -169,6 +199,50 @@ pub fn spawn(config: Option<PathBuf>, shutdown: Arc<AtomicBool>) -> std::io::Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn deck_and_gui_share_selection_and_toggle_from_auto_uses_fresh_selected_streams() {
+        let h = Hub::default();
+        let toggle = || h.command("GNEXUS-LIGHTING/1 toggle");
+        let status = || serde_json::from_str::<serde_json::Value>(&h.command("GNEXUS-LIGHTING/1 status").unwrap()).unwrap();
+        assert!(toggle().is_err());
+        assert_eq!(status()["enabled"], false);
+        h.configure(Settings { enabled:true, devices:[Device::G915].into(), ..Default::default() }).unwrap();
+        h.state.lock().unwrap().idle = Some(Duration::from_secs(800));
+        let frame = br#"{"version":1,"device":"g915","colors":[[1,2,3,4]]}"#;
+        assert!(h.ingest(frame, Instant::now()-FRESH));
+        assert!(h.ingest(br#"{"version":1,"device":"g13","colors":[[0,2,3,4]]}"#, Instant::now()));
+        assert_eq!(status()["streaming"], false);
+        assert_eq!(toggle().unwrap(), "OK");
+        assert_eq!(status()["mode"], "signalrgb");
+        toggle().unwrap();
+        assert_eq!(status()["mode"], "nexus");
+        h.select(Mode::Auto).unwrap();
+        h.ingest(frame, Instant::now());
+        assert_eq!(status()["mode"], "auto"); // querying does not change mode
+        toggle().unwrap();
+        assert_eq!(h.status().mode, Mode::Nexus);
+        h.select(Mode::Auto).unwrap();
+        h.activity();
+        toggle().unwrap();
+        assert_eq!(h.status().mode, Mode::Signalrgb);
+        assert!(h.command("toggle").is_err());
+    }
+    #[test]
+    fn naga_is_opt_in_and_uses_the_same_idle_and_expiry_rules() {
+        let h = Hub::default(); let now = Instant::now();
+        let packet = br#"{"version":1,"device":"razer","colors":[[4,1,2,3],[5,4,5,6]]}"#;
+        h.configure(Settings { enabled:true, ..Default::default() }).unwrap();
+        h.select(Mode::Signalrgb).unwrap();
+        assert!(h.ingest(packet, now));
+        assert!(h.frame_at(Device::Razer, now).is_none());
+        h.configure(Settings { enabled:true, idle_minutes:1, devices:[Device::Razer].into() }).unwrap();
+        h.select(Mode::Auto).unwrap();
+        h.state.lock().unwrap().idle = Some(Duration::from_secs(60));
+        assert_eq!(h.frame_at(Device::Razer, now).unwrap().colors[&5], [4,5,6]);
+        h.activity(); assert!(h.frame_at(Device::Razer, now).is_none());
+        h.select(Mode::Signalrgb).unwrap();
+        assert!(h.frame_at(Device::Razer, now + FRESH).is_none());
+    }
     #[test]
     fn idle_handoff_resume_manual_override_and_stream_failure() {
         let h = Hub::default(); let now = Instant::now();

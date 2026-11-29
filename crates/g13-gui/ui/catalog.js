@@ -206,9 +206,32 @@ function canonicalKey(name) {
 
 const MODIFIERS = ["LeftCtrl", "RightCtrl", "LeftShift", "RightShift", "LeftAlt", "RightAlt", "LeftMeta", "RightMeta"];
 
+const SHORTCUT_GROUPS = {
+  "Windows editing": [
+    ["Copy","LeftCtrl+C"], ["Paste","LeftCtrl+V"], ["Cut","LeftCtrl+X"], ["Undo","LeftCtrl+Z"],
+    ["Redo","LeftCtrl+Y"], ["Delete","Delete"], ["Select all","LeftCtrl+A"],
+  ],
+  "Web browsing": [
+    ["Back","LeftAlt+Left"], ["Forward","LeftAlt+Right"], ["Refresh page","F5"], ["Home page","LeftAlt+Home"],
+    ["Address bar","LeftCtrl+L"], ["Find on page","LeftCtrl+F"], ["New tab","LeftCtrl+T"],
+    ["Close tab","LeftCtrl+W"], ["Reopen closed tab","LeftCtrl+LeftShift+T"],
+    ["Next tab","LeftCtrl+Tab"], ["Previous tab","LeftCtrl+LeftShift+Tab"],
+  ],
+};
+// Profile chords store physical keys. Resolve the displayed letter when the
+// user picks a preset, e.g. logical Z is the W position on an AZERTY layout.
+function shortcutAction([command, shortcut]) {
+  const keys=shortcut.split("+").map(key=>{
+    if(!/^[A-Z]$/.test(key))return key;
+    return KEYBOARD_ROWS.flat().find(([,label])=>label===key)?.[0] ?? key;
+  }).join("+");
+  return {command,keys};
+}
+
 /** Short human label of a stored action (string chord or object). */
 function actionLabel(a) {
   if (a == null) return "";
+  if (a.command && a.keys) return a.command;
   if (isDance(a)) return (a.tap != null ? actionLabel(a.tap) : "·") + "⁺";
   if (typeof a === "string") {
     const keys = a.split("+").map(canonicalKey);
@@ -263,6 +286,8 @@ function danceSummary(a) {
 /** Same action? (for highlighting the current one in the picker) */
 function sameAction(a, b) {
   if (a == null || b == null) return false;
+  if (a.keys) a = a.keys;
+  if (b.keys) b = b.keys;
   if (typeof a === "string" && typeof b === "string") {
     const n = (s) => s.split("+").map(canonicalKey).join("+");
     return n(a) === n(b);

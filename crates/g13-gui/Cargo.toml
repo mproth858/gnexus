@@ -1,6 +1,6 @@
 [package]
 name = "g13-gui"
-version = "1.1.2"
+version = "1.4.0"
 edition.workspace = true
 license.workspace = true
 description = "Logitech G13 configuration app (Tauri) — embeds the g13-daemon engine"
@@ -30,6 +30,7 @@ sysinfo = { version = "0.39", default-features = false, features = ["system"] }
 # file pickers for LGS profile import / export
 tauri-plugin-dialog = "2"
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
+rusqlite = { version = "0.42", features = ["bundled"] }
 
 [target.'cfg(unix)'.dependencies]
 # SIGTERM / SIGHUP (logout, kill) → clean exit, every key released

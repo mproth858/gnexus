@@ -2,8 +2,8 @@
 //!
 //! Keys are sent as **scan codes** (`KEYEVENTF_SCANCODE`) so that games using
 //! DirectInput / Raw Input see them, and so the active layout (AZERTY…) is
-//! honoured. Media keys and Pause have no reliable scan code and are sent as
-//! virtual-key codes.
+//! honoured. Media keys and Pause use virtual-key codes. Num Lock also needs
+//! an explicit virtual key: Windows misidentifies an injected E0 45 scan code.
 //!
 //! Limitation (Windows UIPI): events are silently dropped when the focused
 //! window belongs to an elevated (administrator) process and `g13d` is not
@@ -17,7 +17,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
     MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
     MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN,
-    MOUSEEVENTF_XUP, MOUSEINPUT, SendInput,
+    MOUSEEVENTF_XUP, MOUSEINPUT, SendInput, VK_NUMLOCK,
 };
 
 use super::gamepad::VigemPad;
@@ -46,13 +46,17 @@ impl SendInputInjector {
 
 fn keyboard_input(key: KeyCode, down: bool) -> INPUT {
     let up_flag = if down { 0 } else { KEYEVENTF_KEYUP };
-    let (w_vk, w_scan, flags) = match key.win() {
+    let (w_vk, w_scan, flags) = if key == KeyCode::NumLock {
+        // Match the physical Num Lock event's virtual key, scan code and E0
+        // flag. SCANCODE would make Windows ignore VK_NUMLOCK and misidentify it.
+        (VK_NUMLOCK, 0x45, KEYEVENTF_EXTENDEDKEY | up_flag)
+    } else { match key.win() {
         WinKey::Scan { code, extended } => {
             let ext = if extended { KEYEVENTF_EXTENDEDKEY } else { 0 };
             (0, code, KEYEVENTF_SCANCODE | ext | up_flag)
         }
         WinKey::Vk(vk) => (vk, 0, up_flag),
-    };
+    }};
     INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
@@ -86,7 +90,13 @@ fn mouse_input(dx: i32, dy: i32, data: u32, flags: u32) -> INPUT {
 fn send(inputs: &[INPUT]) -> PlatformResult {
     // SAFETY: `inputs` is a valid slice of initialised INPUT structs and the
     // size argument matches the struct layout from windows-sys.
-    let sent = unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), size_of::<INPUT>() as i32) };
+    let sent = unsafe {
+        SendInput(
+            inputs.len() as u32,
+            inputs.as_ptr(),
+            size_of::<INPUT>() as i32,
+        )
+    };
     if sent as usize == inputs.len() {
         Ok(())
     } else {
@@ -120,7 +130,11 @@ impl InputInjector for SendInputInjector {
     }
 
     fn mouse_wheel(&self, delta: i32, horizontal: bool) -> PlatformResult {
-        let flags = if horizontal { MOUSEEVENTF_HWHEEL } else { MOUSEEVENTF_WHEEL };
+        let flags = if horizontal {
+            MOUSEEVENTF_HWHEEL
+        } else {
+            MOUSEEVENTF_WHEEL
+        };
         // mouseData is a DWORD interpreted as signed by Windows.
         let data = delta.saturating_mul(WHEEL_DELTA) as u32;
         send(&[mouse_input(0, 0, data, flags)])
@@ -139,5 +153,26 @@ impl InputInjector for SendInputInjector {
 
     fn gamepad_unplug(&self) -> PlatformResult {
         self.pad.unplug()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn num_lock_has_an_explicit_identity_on_press_and_release() {
+        for down in [true, false] {
+            let event = keyboard_input(KeyCode::NumLock, down);
+            // SAFETY: keyboard_input creates the ki member of the INPUT union.
+            let ki = unsafe { event.Anonymous.ki };
+            assert_eq!(ki.wVk, VK_NUMLOCK);
+            assert_eq!(ki.wScan, 0x45);
+            assert_eq!(ki.dwFlags, KEYEVENTF_EXTENDEDKEY | if down { 0 } else { KEYEVENTF_KEYUP });
+            assert_eq!(ki.dwExtraInfo, INJECT_TAG);
+        }
+        let normal = unsafe { keyboard_input(KeyCode::Digit7, true).Anonymous.ki };
+        assert_eq!(normal.dwFlags, KEYEVENTF_SCANCODE);
+        assert_eq!(normal.wScan, 0x08);
     }
 }

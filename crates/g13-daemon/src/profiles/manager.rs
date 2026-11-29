@@ -29,6 +29,7 @@ pub struct ProfileManager {
     /// "Test everywhere": this profile is active in every application,
     /// rules and default ignored, until unpinned.
     pinned: Option<String>,
+    shared: Option<std::sync::Arc<super::shared::Shared>>,
     /// Applications seen in the foreground, most recent first (shared with
     /// the GUI to offer "bind to this game").
     recent: RecentApps,
@@ -55,6 +56,7 @@ impl ProfileManager {
             preview: None,
             self_exe,
             pinned: None,
+            shared: None,
             recent: RecentApps::default(),
         }
     }
@@ -80,6 +82,19 @@ impl ProfileManager {
     pub fn set_pinned(&mut self, id: Option<String>) {
         self.pinned = id;
         self.next_poll = Instant::now();
+    }
+
+    pub fn use_shared(&mut self, shared: std::sync::Arc<super::shared::Shared>) { self.shared=Some(shared); }
+
+    fn shared_g13(&self) -> Option<String> {
+        let target=self.shared.as_ref()?.target();
+        if let Some(id)=&target.links.g13 && self.store.get(id).is_some() {return Some(id.clone())}
+        if let Some(id)=self.store.ids().find(|id|self.store.profile(id).is_some_and(|p|p.name.eq_ignore_ascii_case(&target.name)) && *id!=self.store.default_id()) {return Some(id.to_owned())}
+        target.apps.iter().find_map(|exe|{
+            let app=crate::platform::ForegroundApp {process_name:exe.clone(),..Default::default()};
+            let id=self.store.select(&app);
+            (id!=self.store.default_id()).then(||id.to_owned())
+        }).or_else(||target.manual.then(||self.store.default_id().to_string()))
     }
 
     pub fn pinned(&self) -> Option<&str> {
@@ -137,49 +152,31 @@ impl ProfileManager {
     /// default profile if no rule matches. While our own window is focused,
     /// the preview profile (if any) wins.
     pub fn poll_foreground(&mut self, engine: &mut Engine) {
-        if let Some(id) = self.pinned.clone().filter(|id| self.store.get(id).is_some()) {
-            // still track the foreground app (LCD shows it), but don't switch
-            if let Some(Ok(Some(app))) = self.watcher.as_mut().map(|w| w.current()) {
-                if self.last_exe.as_deref() != Some(app.process_name.as_str()) {
-                    self.remember(&app);
-                }
-                self.last_exe = Some(app.process_name);
-            }
-            self.activate(&id, engine);
-            return;
-        }
-        let preview = self.preview.clone().filter(|id| self.store.get(id).is_some());
-        let Some(watcher) = self.watcher.as_mut() else {
-            if let Some(id) = preview {
-                self.activate(&id, engine);
-            }
-            return;
-        };
-        let app = match watcher.current() {
-            Ok(Some(app)) => app,
-            // No focused window (lock screen, desktop transition…): keep the current profile.
-            Ok(None) => return,
-            Err(PlatformError::Unsupported(what)) => {
+        let app = match self.watcher.as_mut().map(|w|w.current()) {
+            Some(Ok(app)) => app,
+            Some(Err(PlatformError::Unsupported(what))) => {
                 log::warn!("profile auto-switch disabled: {what} unsupported");
-                self.watcher = None;
-                return;
+                self.watcher=None;
+                None
             }
-            Err(e) => {
-                log::debug!("foreground detection failed: {e}");
-                return;
-            }
+            Some(Err(e)) => {log::debug!("foreground detection failed: {e}");None}
+            None=>None,
         };
-        if self.last_exe.as_deref() != Some(app.process_name.as_str()) {
-            log::debug!("foreground: {} — {:?}", app.process_name, app.title);
-            self.last_exe = Some(app.process_name.clone());
-            self.remember(&app);
+        if let Some(app)=&app && self.last_exe.as_deref()!=Some(&app.process_name) {
+            self.remember(app);
+            self.last_exe=Some(app.process_name.clone());
+            if !self.is_self(&app.process_name) && let Some(shared)=&self.shared {
+                shared.focus(Some(&app.process_name));
+            }
         }
-        let ours = self.self_exe.as_deref().is_some_and(|me| me.eq_ignore_ascii_case(&app.process_name));
-        let target = match preview {
-            Some(id) if ours => id,
-            _ => self.store.select(&app).to_string(),
-        };
-        self.activate(&target, engine);
+        let target=self.shared_g13()
+            .or_else(||self.pinned.clone().filter(|id|self.store.get(id).is_some()))
+            .or_else(||{
+                let preview=self.watcher.is_none() || app.as_ref().is_some_and(|a|self.is_self(&a.process_name));
+                self.preview.clone().filter(|id|preview && self.store.get(id).is_some())
+            })
+            .or_else(||app.as_ref().map(|app|self.store.select(app).to_string()));
+        if let Some(id)=target {self.activate(&id,engine);}
     }
 
     /// Hot reload: re-read changed files; re-apply the active profile if it

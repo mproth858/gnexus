@@ -6,7 +6,7 @@
   <title>G Nexus</title>
   <link rel="stylesheet" href="style.css">
 </head>
-<body>
+<body class="no-devices">
   <header class="top">
     <div class="brand">
       <svg viewBox="0 0 24 24" class="brand-hex"><path d="M12 1.5 21.5 7v10L12 22.5 2.5 17V7z"/></svg>
@@ -18,7 +18,9 @@
       <button data-dev="mouse" class="off"><svg class="ic-mouse" viewBox="98 220 354 572"><path d="M271 236 L322 226 L329 233 Q372 248 400 269 Q424 335 436 418 Q444 480 438 552 Q446 615 443 662 Q436 710 412 745 Q375 785 295 785 Q222 784 190 735 Q172 695 158 656 Q135 630 106 604 Q104 545 123 477 L141 462 Q142 405 153 352 Q166 298 182 267 Q224 248 271 236 Z"/><path d="M271 236 L271 515 Q271 526 282 526 L322 515 Q332 512 332 500 L329 233 M175 533 L271 495 M332 480 L424 449"/><rect x="286" y="322" width="28" height="78" rx="12"/></svg><span id="mouse-tab-name" class="mouse-tab-name">SOURIS</span><i id="mouse-batt" class="mouse-batt"></i></button>
       <button data-dev="headset" class="off"><svg class="ic-headset" viewBox="0 0 24 24"><path d="M4 15v-3a8 8 0 0 1 16 0v3"/><rect x="2.5" y="13.5" width="4.5" height="7" rx="2"/><rect x="17" y="13.5" width="4.5" height="7" rx="2"/><path d="M4.5 20.5c0 1.6 2.4 2.2 6 2"/></svg><span class="headset-tab-name">CASQUE</span><i class="headset-batt"></i></button>
       <button data-dev="microphone" class="off"><svg viewBox="0 0 24 24"><rect x="8" y="2" width="8" height="13" rx="4"/><path d="M5 11v2a7 7 0 0 0 14 0v-2M12 20v3M8 23h8"/></svg><span>Yeti GX</span></button>
+      <button data-dev="razer" class="off"><svg viewBox="0 0 24 24"><rect x="5" y="2" width="14" height="20" rx="7"/><path d="M12 2v7M5 10h14"/></svg><span>Naga V2 Pro</span></button>
       <button data-dev="keyboard" class="off"><svg viewBox="0 0 24 24"><rect x="1" y="5" width="22" height="14" rx="2"/><path d="M4 9h16M4 12h16M7 16h10"/></svg><span>G915</span></button>
+      <button data-dev="pedal" class="off"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 16 17 5l3 1v12H4zM8 14l8-7M3 20h18"/></svg><span>FS22</span></button>
     </nav>
 
     <div class="status">
@@ -31,11 +33,28 @@
     </button>
   </header>
 
+  <div class="app-profile-bar">
+    <label for="app-switch">App profile</label>
+    <select id="app-switch" disabled><option>Loading profiles…</option></select>
+    <button class="ghost small" id="app-manage">Manage profiles</button>
+    <div class="quick-light">
+      <span id="light-source-label">Lighting</span>
+      <div class="source-switch" id="quick-light-modes" role="group" aria-labelledby="light-source-label">
+        <button type="button" data-mode="nexus" aria-pressed="false" disabled>G Nexus</button>
+        <button type="button" data-mode="signalrgb" aria-pressed="false" disabled>SignalRGB</button>
+        <button type="button" data-mode="auto" aria-pressed="false" disabled>Auto</button>
+      </div>
+      <span id="quick-light-status"></span>
+    </div>
+  </div>
+
   <!-- the profile of the device shown (G13, mouse or headset) and what can be done with it -->
+  <section id="no-devices" class="empty-device-state" role="status"><h1>No supported devices connected</h1><p>Connect a device to show its controls. Connected devices appear automatically.</p></section>
   <div class="profile-row">
     <div class="profile-bar">
       <span class="cap" id="profile-num">PROFIL</span>
       <span class="profile-title" id="profile-name">—</span>
+      <button class="ghost small" id="btn-game-profiles" title="Browse Logitech games and personal profiles">GAME PROFILES</button>
       <button class="icon-btn" id="btn-new" title="Nouveau profil"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button>
       <button class="icon-btn" id="btn-dup" title="Dupliquer le profil"><svg viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg></button>
       <button class="icon-btn" id="btn-rename" title="Renommer le profil"><svg viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16z"/><path d="m13.5 6.5 4 4"/></svg></button>
@@ -153,6 +172,81 @@
         <span class="rail-cap">PROFILS</span>
       </div>
     </aside>
+  </main>
+
+  <main id="fs-page" aria-labelledby="fs-title">
+    <div class="kb-heading"><h1 id="fs-title">FS22 foot switch</h1><p>PCsensor · USB · Single pedal</p></div>
+    <section class="fs-panel" aria-labelledby="fs-assignment">
+      <h2 id="fs-assignment">Pedal assignment</h2>
+      <p>Editing <strong id="fs-profile"></strong></p>
+      <label for="fs-mode">When pressed</label>
+      <select id="fs-mode"><option value="original">Use original assignment</option><option value="action">Key, shortcut or mouse action</option><option value="sequence">Key sequence</option></select>
+      <button id="fs-pick" class="ghost" hidden>Choose action</button>
+      <div id="fs-keys" hidden><label for="fs-sequence">Keys in order</label>
+        <input id="fs-sequence" autocomplete="off" spellcheck="false" aria-describedby="fs-seq-help">
+        <p id="fs-seq-help">Separate up to 38 keys with spaces, for example T E S T Enter.</p></div>
+      <p class="fs-readback">On the pedal <strong id="fs-onboard">Reading…</strong></p>
+      <div class="fs-buttons"><button class="primary" id="fs-save">Save assignment</button><button class="ghost" id="fs-discard">Discard edits</button></div>
+      <p id="fs-feedback" role="status"></p>
+    </section>
+  </main>
+
+  <main id="razer-page" class="razer-page">
+    <div class="kb-heading"><h1>Naga V2 Pro</h1><p id="razer-state" role="status">Looking for your mouse…</p></div>
+    <p>Close Razer Synapse before enabling control. Keep the original Naga devices disabled in SignalRGB when using the bridge.</p>
+    <fieldset id="razer-controls"><legend>Mouse controls</legend>
+      <label class="mic-control"><input id="naga-enabled" type="checkbox"> Control DPI and buttons with G Nexus</label>
+      <p class="muted small-print">Mouse assignments and macros run while G Nexus is open. Turning control off restores the captured mouse settings. Ctrl + Alt + Pause stops software actions.</p>
+      <div class="naga-map-heading"><h2 id="naga-map-title">Button assignments</h2><span>Editing <b id="naga-map-profile"></b></span></div>
+      <p id="naga-game-actions" class="muted small-print"></p>
+      <div class="naga-row"><label>Side plate in use <select id="naga-plate"><option value="0">Detect automatically</option><option value="3">12 buttons</option><option value="4">6 buttons</option><option value="1">2 buttons</option></select></label><label>Side plate to edit <select id="naga-view"><option value="3">12 buttons</option><option value="4">6 buttons</option><option value="1">2 buttons</option></select></label></div>
+      <section id="naga-buttons" aria-labelledby="naga-map-title">
+        <div class="naga-map-canvas">
+          <div class="naga-map-tabs" role="group" aria-label="Mouse surface">
+            <button type="button" data-surface="side" aria-pressed="true">Side plate</button>
+            <button type="button" data-surface="top" aria-pressed="false">Top &amp; wheel</button>
+          </div>
+          <div class="naga-map-face" id="naga-map-face">
+            <span class="naga-map-front">← Front of mouse</span>
+            <div class="naga-plate">
+              <svg viewBox="0 0 300 320" preserveAspectRatio="none" aria-hidden="true">
+                <g transform="translate(0 320) rotate(-90)">
+                  <path class="naga-shell" d="M35 27 Q100 22 173 8 Q191 4 207 16 C237 34 267 44 279 76 C296 119 308 183 297 222 Q288 263 239 278 L177 293 L42 280 Q25 278 24 263 L16 58 Q15 32 35 27Z"/>
+                  <path class="naga-seam" d="M25 56 Q24 38 40 35 Q109 28 170 17 M43 272 L174 284 Q232 272 259 255 M197 18 Q221 35 235 38"/>
+                  <path class="naga-keywell" d="M33 61 L256 44 Q269 44 270 57 L285 232 Q287 246 274 248 L55 265 Q42 266 40 252 L26 76 Q25 64 33 61Z"/>
+                </g>
+              </svg>
+              <div id="naga-map-keys" class="naga-map-keys" role="group" aria-label="Mouse buttons"></div>
+            </div>
+            <span class="naga-map-legend">— &nbsp; Original assignment</span>
+          </div>
+        </div>
+        <aside class="naga-map-inspector" aria-label="Selected button assignment">
+          <div class="naga-selection"><b id="naga-map-number" aria-hidden="true"></b><div><span class="naga-map-caption">Selected button</span><h3 id="naga-map-button"></h3></div></div>
+          <div class="naga-readout"><span class="naga-map-caption">Current assignment</span><strong id="naga-map-action"></strong><span id="naga-map-description"></span></div>
+          <label class="naga-map-caption" for="naga-assignment">Change assignment</label>
+          <select id="naga-assignment"></select>
+          <button id="naga-pick" type="button" class="ghost">Choose action…</button>
+        </aside>
+      </section>
+      <p class="muted small-print">Up to 12 software actions per active side plate. Simple keys and mouse buttons do not use this limit. Software actions reserve F13–F24 across keyboards while active; avoid assigning those keys elsewhere.</p>
+      <h2>Sensitivity</h2>
+      <div id="naga-dpi" class="naga-row"></div><button id="naga-stage-add" class="ghost">Add DPI stage</button>
+      <div class="naga-row"><label>DPI while shift is held <input id="naga-shift" type="number" min="100" max="30000" step="50"></label><label>Polling rate <select id="naga-polling"><option value="">Keep original</option><option value="125">125 Hz</option><option value="500">500 Hz</option><option value="1000">1000 Hz</option></select></label></div>
+      <details id="naga-macros"><summary>Macros</summary><div class="naga-macro-grid"><div id="naga-macro-list" class="macro-list"></div><div id="naga-macro-edit" class="macro-edit"></div></div></details>
+    </fieldset>
+    <div class="naga-savebar"><button id="naga-save" class="ghost">Save controls</button><button id="naga-discard" class="ghost">Discard control edits</button><span id="naga-feedback" role="status"></span></div>
+    <p id="naga-active" role="status"></p>
+    <p id="naga-last-input" role="status"></p>
+    <fieldset><legend>Saved lighting</legend>
+      <label class="mic-control"><input id="razer-enabled" type="checkbox"> Control lighting with G Nexus</label>
+      <div class="mic-control"><label>Logo <input id="razer-logo" type="color" value="#00ff00"></label><label>Side panel <input id="razer-panel" type="color" value="#00ff00"></label></div>
+      <label class="mic-control">Brightness <input id="razer-brightness" type="range" min="0" max="100" value="100"><output id="razer-brightness-value">100%</output></label>
+      <p class="muted small-print">These colors return when you resume activity or select Use G Nexus. Turning off control restores the lighting captured before G Nexus took control.</p>
+      <div class="mic-control"><button id="razer-save" class="ghost" type="button">Apply and save lighting</button><button id="razer-reset" class="ghost" type="button">Discard lighting edits</button></div>
+      <p id="razer-feedback" role="status"></p>
+    </fieldset>
+    <p>Select Naga V2 Pro in Settings → Lighting to include it in automatic SignalRGB switching.</p>
   </main>
 
   <main id="microphone-page" class="microphone-page">
@@ -428,11 +522,13 @@
     <div class="picker-right">
     <nav class="tabs" id="picker-tabs">
       <button data-tab="keyboard" class="on">CLAVIER</button>
+      <button data-tab="shortcuts">SHORTCUTS</button>
       <button data-tab="basic">TOUCHES</button>
       <button data-tab="media">MÉDIA</button>
       <button data-tab="mouse">SOURIS</button>
       <button data-tab="pad">MANETTE</button>
       <button data-tab="macros">MACROS</button>
+      <button data-tab="games">GAME COMMANDS</button>
     </nav>
     <div class="mods" id="mods">
       <span class="cap">COMBINAISON</span>
@@ -572,11 +668,13 @@
       <div class="group-cap">LIGHTING SOURCE</div>
       <div class="tiles" id="light-modes"><button class="tile wide" data-mode="auto">Automatic</button><button class="tile wide" data-mode="signalrgb">Use SignalRGB</button><button class="tile wide" data-mode="nexus">Use G Nexus</button></div>
       <p id="light-status" role="status" class="small-print"></p>
-      <p class="muted small-print">G13: one backlight color. G915: individual keys. G502 X PLUS: individual LEDs. Yeti GX: discovered RGB zones (hardware validation pending). PRO X Wireless has no controllable RGB lighting.</p>
-      <div class="group-cap">KEY / STREAM DECK ACTIONS</div>
-      <p class="small-print">In a G13 or G915 assignment, open MACROS and choose a lighting action. For Stream Deck, use System → Open, select g13-studio.exe and add one of these arguments:</p>
-      <p><code>--lighting signalrgb</code><br><code>--lighting nexus</code><br><code>--lighting auto</code></p>
-      <p class="muted small-print">G Nexus must already be running. Install the supplied G Nexus SignalRGB add-on on HAL; setup instructions are included with the preview.</p>
+      <p class="muted small-print">G13: one backlight color. G915: individual keys. G502 X PLUS: individual LEDs. Yeti GX: ring. Naga V2 Pro: logo and side panel. PRO X Wireless has no controllable RGB lighting.</p>
+      <div class="win-only">
+        <div class="group-cap">STREAM DECK</div>
+        <p class="small-print">Install the action, then drag <strong>G Nexus → Toggle Lighting</strong> onto a key in Stream Deck. Each press switches sources while G Nexus is running.</p>
+        <button class="ghost small" id="light-deck-install">Install Stream Deck action</button>
+      </div>
+      <p class="muted small-print">For a G13, G915 or Naga assignment, open Macros and choose a lighting action.</p>
     </div>
     <div class="set-pane hidden about" data-pane="about">
       <div class="about-head"><span class="about-name">G NEXUS</span><span class="muted" id="about-version">—</span></div>
@@ -631,6 +729,28 @@
     </div>
   </section>
 
+  <section class="sheet" id="app-profiles" aria-labelledby="app-profiles-title">
+    <div class="sheet-head"><div class="target"><span class="target-key" id="app-profiles-title">App profiles</span></div>
+      <button class="icon-btn" data-close aria-label="Close app profiles">×</button></div>
+    <fieldset id="app-profile-fields">
+      <div class="naga-row"><label><input id="naga-automatic" type="checkbox"> Switch profiles for the foreground app</label><label>Default profile <select id="naga-default"></select></label><label>Manual profile <select id="naga-manual"></select></label></div>
+      <div class="naga-row"><label>Edit profile <select id="naga-profile"></select></label><button id="naga-add" class="ghost">New</button><button id="naga-games" class="ghost">Game profiles</button><button id="naga-copy" class="ghost">Duplicate</button><button id="naga-delete" class="ghost">Delete</button><button id="naga-use" class="ghost">Use this profile</button></div>
+      <div class="naga-row"><label>Name <input id="naga-name" maxlength="100"></label><label class="naga-grow">Applications <input id="naga-apps" placeholder="game.exe, editor.exe"></label></div>
+      <p class="muted small-print">Enter executable names, separated by commas. If several profiles match, the first profile wins. Unmatched apps use the default profile.</p>
+      <div id="app-device-links" class="naga-row"></div>
+      <p class="muted small-print">Use a profile to edit its G915 banks and device lighting on their device pages.</p>
+    </fieldset>
+    <div class="sheet-foot"><span id="app-feedback" role="status"></span><button class="ghost" id="app-discard">Discard edits</button><button class="primary" id="app-save">Save profiles</button></div>
+  </section>
+
+  <section class="sheet tall" id="game-profiles">
+    <div class="sheet-head">
+      <div class="target"><span class="target-key">GAME PROFILES</span><span class="target-bank">Logitech command library</span></div>
+      <button class="icon-btn" data-close title="Close"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+    </div>
+    <div id="game-profile-browser" class="game-browser-host"></div>
+  </section>
+
   <!-- import / export report -->
   <section class="modal" id="report">
     <div class="sheet-head">
@@ -663,10 +783,14 @@
   <!-- colour picker (centred) -->
   <section class="modal small" id="colorpick">
     <div class="sheet-head"><div class="target"><span class="target-key">COULEUR</span><span class="target-bank" id="cp-bank">MENU M1</span></div></div>
-    <div class="cp-presets" id="cp-presets"></div>
+    <div class="group-cap">PRESET COLORS</div>
+    <div class="cp-presets" id="cp-presets" aria-label="Preset colors"></div>
     <canvas id="cp-sv" width="372" height="150"></canvas>
     <input type="range" id="cp-hue" min="0" max="359" value="0">
-    <div class="cp-row"><span class="cp-swatch" id="cp-swatch"></span><input type="text" id="cp-hex" maxlength="7" spellcheck="false"></div>
+    <div class="cp-row"><span class="cp-swatch" id="cp-swatch"></span><input type="text" id="cp-hex" maxlength="7" spellcheck="false" aria-label="Hex color"></div>
+    <div class="cp-saved-head"><span class="group-cap">MY COLORS</span><button class="ghost" id="cp-save-color">SAVE COLOR</button></div>
+    <div class="cp-presets cp-custom" id="cp-custom" aria-label="Saved colors"></div>
+    <p class="muted cp-palette-status" id="cp-palette-status" role="status">Saved colors are shared across all devices.</p>
     <div class="row-end"><button class="ghost" id="cp-cancel">ANNULER</button><button class="primary" id="cp-ok">APPLIQUER</button></div>
   </section>
   <div class="toast" id="toast"></div>
@@ -684,7 +808,10 @@
   <script src="g915-layout.js"></script>
   <script src="keyboard.js"></script>
   <script src="microphone.js"></script>
+  <script src="footswitch.js"></script>
+  <script src="razer.js"></script>
   <script src="app.js"></script>
+  <script src="game-commands.js"></script>
   <script src="lighting.js"></script>
 </body>
 </html>

@@ -42,15 +42,79 @@
       gshift: [{ mouse: "Left" }, { mouse: "Right" }, "LeftCtrl+T", { mouse: "Back" }, null, { mouse: "Forward" }, "LeftCtrl+LeftShift+Tab",
         "LeftCtrl+Tab", "LeftCtrl+0", "LeftCtrl+Z", "LeftCtrl+X", null, null, null, null, null] },
   };
-  let keyboard = { connected: true, name: "G915", transport: "LIGHTSPEED", voltage_mv: 3998, regular_supported: true, regular_active: false,
+  let keyboard = { connected: !q.has("nokb"), name: "G915", transport: "LIGHTSPEED", voltage_mv: 3998, regular_supported: true, regular_active: false,
     per_key_supported: true, get color_keys() { return [...ALL_CODES.filter(key => !/^F(1[3-9]|2[0-4])$/.test(key) && !["VolumeUp", "VolumeDown", "MediaStop"].includes(key)), "G1", "G2", "G3", "G4", "G5", "Logo", "Brightness"]; },
     lighting_supported: true, brightness_supported: true, gkeys_supported: true, bank: "M1", held: 0, revision: 0,
     settings: { enabled: false, color: null, brightness: null, regular_enabled: false, regular_keys: {}, per_key_enabled: false, key_colors: {},
       profile: { name: "G915", banks: { M1: {}, M2: {}, M3: {} }, macros: {} } } };
+  let razer = { connected: !q.has("nonaga"), connection: "USB", settings: {enabled:false,brightness:100,colors:{4:"#00ff00",5:"#00ff00"},controls:{enabled:false,automatic:true,default_profile:"default",selected_profile:"default",plate:0,profiles:[{id:"default",name:"Default",apps:[],dpi:[400,800,1600,3200,6400],default_stage:2,shift_dpi:400,polling:null,buttons:{},macros:{}}]}}, lighting_active:false, synapse_running:false, revision:0, controls_revision:0, controls_active:false, side_plate:3, error:false };
+  let pedal = {connected:q.has("fs22"),app_profile:"default",assignment:null,onboard:"B",error:null};
   let microphone = { present: !q.has("nomic"), connected: !q.has("nomic"), name: "Yeti GX", gain: q.has("nomic") ? null : 65,
     muted: q.has("nomic") ? null : false, smart_lock: q.has("nomic") ? null : false, zones: q.has("nomic") ? [] : [{ id: 0, static_effect: 1 }, { id: 1, static_effect: 1 }],
     settings: { colors: null }, lighting_active: false, input_supported: true, input: q.has("nomic") ? null : { device: "Microphone (Yeti GX)", peak: 0.25, muted: false }, revision: 0, error: false };
+  keyboard.app_profile=microphone.app_profile=razer.app_profile="default";
+  function deviceSnapshot(){
+    const {controls,...lighting}=razer.settings;
+    return structuredClone({keyboard:keyboard.settings,yeti:microphone.settings,naga:lighting,pedal:pedal.assignment});
+  }
+  const baseline=deviceSnapshot(), slots=new Map();
+  const catalog=()=>({controls:structuredClone(razer.settings.controls),active:razer.app_profile,revision:razer.controls_revision});
+  const gameCatalog = window.__GNEXUS_TEST_CATALOG__ || [
+    { id: "ghub-stock:wow", name: "World of Warcraft", source: "G HUB stock", notes: [],
+      profile: { name: "World of Warcraft", rules: [{ exe: "Wow.exe" }], banks: { M1: {}, M2: {}, M3: {} }, macros: {} },
+      commands: [
+        { id: "1", name: "Hot Bar Slot 1", category: "Interface", action: { command: "Hot Bar Slot 1", keys: "1" }, sequence: null, bindings: [], unavailable: null },
+        { id: "2", name: "Pet Attack", category: "Pet", action: { command: "Pet Attack", keys: "RightCtrl+1" }, sequence: null, bindings: [], unavailable: null },
+        { id: "3", name: "Unsupported integration", category: "Integration", action: null, sequence: null, bindings: [], unavailable: "Requires G HUB integration" },
+      ] },
+    { id: "ghub-personal:wow", name: "World of Warcraft · WOW", source: "G HUB personal", notes: ["Choose which G13 controls receive these commands."],
+      profile: { name: "World of Warcraft · WOW", rules: [{ exe: "Wow.exe" }], banks: { M1: {}, M2: {}, M3: {} }, macros: {} },
+      commands: [{ id: "c1", name: "C1", category: "My commands", action: { macro: "C1" },
+        sequence: { mode: "once", steps: ["down LeftCtrl", "wait 50", "down 1", "wait 50", "up 1", "up LeftCtrl"] }, bindings: ["g915_g1_m2"], unavailable: null }] },
+    { id: "lgs-personal:warlock", name: "WORLOCK2", source: "LGS personal", notes: [],
+      profile: { name: "WORLOCK2", rules: [{ exe: "Wow.exe" }], banks: { M1: { G1: { command: "Hot Bar Slot 1", keys: "1" } }, M2: {}, M3: {} }, macros: {} },
+      commands: [{ id: "slot1", name: "Hot Bar Slot 1", category: "Commands", action: { command: "Hot Bar Slot 1", keys: "1" }, sequence: null, bindings: ["M1 G1"], unavailable: null }] },
+  ];
   const commands = {
+    list_game_catalog: () => ({ warnings: [], entries: gameCatalog.map(g => ({ id: g.id, name: g.name, source: g.source, commands: g.commands.length, available: g.commands.filter(c => c.action).length, layout: Object.values(g.profile.banks).some(b => Object.keys(b).length) })) }),
+    game_catalog_entry: ({ id }) => structuredClone(gameCatalog.find(g => g.id === id)),
+    create_game_profile: ({ id }) => {
+      const game = gameCatalog.find(g => g.id === id), profileId = "game-" + Object.keys(profiles).length;
+      profiles[profileId] = structuredClone(game.profile);
+      return { id: profileId, name: game.name, skipped: game.notes };
+    },
+    set_razer_lighting: ({ settings }) => {
+      razer = {...razer, settings:{...structuredClone(settings),controls:razer.settings.controls}, lighting_active:settings.enabled, revision:razer.revision+1, message:"Naga lighting saved"};
+      setTimeout(()=>emit({type:"razer",status:structuredClone(razer)}),30);
+    },
+    save_footswitch: ({appProfile,assignment}) => {
+      if (!pedal.connected || pedal.app_profile !== appProfile) throw "Return to the app profile you were editing";
+      pedal = {...pedal,assignment,onboard:assignment?.sequence ? `Key sequence (${assignment.sequence.length} keys)` : actionLabel(assignment?.keys || assignment) || "B"};
+      emit({type:"pedal",status:structuredClone(pedal)});
+      return structuredClone(pedal);
+    },
+    get_app_profiles:catalog,
+    save_app_profiles: ({controls,copies,revision}) => {
+      if(revision!==razer.controls_revision)throw "App profiles changed. Discard edits and try again.";
+      slots.set(razer.app_profile,deviceSnapshot());
+      for(const [id,source] of Object.entries(copies||{}))if(!slots.has(id))slots.set(id,structuredClone(slots.get(source)||baseline));
+      const p=controls.profiles.find(p=>p.id===(controls.automatic?controls.default_profile:controls.selected_profile));
+      if(p.id!==razer.app_profile){
+        const saved=structuredClone(slots.get(p.id)||baseline);
+        keyboard={...keyboard,settings:saved.keyboard,app_profile:p.id,bank:saved.keyboard.active_bank||"M1"};
+        microphone={...microphone,settings:saved.yeti,app_profile:p.id};
+        razer.settings={...razer.settings,...saved.naga};
+        pedal={...pedal,app_profile:p.id,assignment:saved.pedal,onboard:saved.pedal?.sequence ? `Key sequence (${saved.pedal.sequence.length} keys)` : actionLabel(saved.pedal?.keys || saved.pedal) || "B"};
+        emit({type:"pedal",status:structuredClone(pedal)});
+        emit({type:"keyboard",status:structuredClone(keyboard)});
+        emit({type:"microphone",status:structuredClone(microphone)});
+      }
+      razer={...razer,app_profile:p.id,settings:{...razer.settings,controls:structuredClone(controls)},controls_revision:razer.controls_revision+1,
+        controls_error:null,controls_active:controls.enabled,active_profile:controls.enabled?p.name:null,dpi:controls.enabled?p.dpi[p.default_stage]:null,side_plate:controls.plate||3};
+      emit({type:"razer",status:structuredClone(razer)});
+      emit({type:"app_profiles"});
+      return catalog();
+    },
     set_microphone_control: ({ control, value }) => {
       if (!microphone.connected) throw "Yeti GX is not connected";
       if (control === "gain") microphone.gain = value;
@@ -77,7 +141,7 @@
       keyboard = { ...keyboard, regular_active: false, message: "Regular-key assignments paused. Apply to resume." };
       setTimeout(() => emit({ type: "keyboard", status: keyboard }), 20);
     },
-    get_status: () => ({ keyboard, microphone, connected: !location.hash.includes("offline"), bank: "M1", active_profile: "demo", recording: false, display_on: true, dry_run: true, error: null }),
+    get_status: () => ({ keyboard, microphone, razer, pedal, connected: !q.has("nog13") && !location.hash.includes("offline"), bank: "M1", active_profile: "demo", recording: false, display_on: true, dry_run: true, error: null }),
     list_profiles: () => Object.entries(profiles).map(([id, p], i) => ({ id, number: i + 1, name: p.name, default: !!p.default, apps: p.rules.map((r) => r.exe || r.title), error: null })),
     set_preview: () => {},
     set_pinned: () => {},
@@ -90,10 +154,15 @@
     }),
     assign_game: ({ id, exe }) => { profiles[id].rules.push({ exe }); },
     load_profile: ({ id }) => structuredClone(profiles[id]),
-    save_profile: ({ id, profile }) => {
+    save_profile: ({ id, profile, assignedKeys = [] }) => {
+      const key = settings.overlay_key;
+      const claimed = key && ["M1", "M2", "M3"].some(bank => profile.banks?.[bank]?.[key] != null &&
+        (assignedKeys.includes(key) || JSON.stringify(profile.banks[bank][key]) !== JSON.stringify(profiles[id]?.banks?.[bank]?.[key])));
+      if (claimed) settings.overlay_key = null;
       if (profile.default) for (const p of Object.values(profiles)) p.default = false;
       profiles[id] = structuredClone(profile);
       console.log("[mock] saved", id, profile);
+      return claimed ? key : null;
     },
     create_profile: ({ name, from }) => {
       const id = name.toLowerCase().replace(/[^a-z0-9]+/g, "-");
@@ -101,10 +170,21 @@
       return id;
     },
     delete_profile: ({ id }) => { delete profiles[id]; },
-    get_lighting: () => structuredClone(lighting),
+    get_lighting: () => ({...structuredClone(lighting),signal_requested:lighting.settings.enabled && (lighting.mode==="signalrgb" ||
+      (lighting.mode==="auto" && lighting.idle_seconds>=lighting.settings.idle_minutes*60))}),
+    install_stream_deck_action: () => {},
     set_lighting: ({settings}) => { if (settings.idle_minutes < 1 || settings.idle_minutes > 240) throw "Idle timeout must be between 1 and 240 minutes"; lighting.settings = structuredClone(settings); if (!settings.enabled) lighting.mode = "auto"; },
     select_lighting: ({mode}) => { if (mode === "signalrgb" && !lighting.settings.enabled) throw "Enable the SignalRGB bridge in Settings first"; lighting.mode = mode; },
     get_settings: () => settings,
+    color_palette: () => JSON.parse(localStorage.getItem("gnexus-test-colors") || "[]"),
+    save_color_swatch: ({color, remove}) => {
+      let colors = JSON.parse(localStorage.getItem("gnexus-test-colors") || "[]");
+      color = color.toUpperCase();
+      if (remove) colors = colors.filter(c => c !== color);
+      else if (!colors.includes(color)) colors.push(color);
+      localStorage.setItem("gnexus-test-colors", JSON.stringify(colors));
+      return colors;
+    },
     set_settings: (a) => { settings = { ...settings, autostart: a.autostart, start_minimized: a.startMinimized, close_to_tray: a.closeToTray, overlay_key: a.overlayKey, overlay_position: a.overlayPosition, auto_backup: a.autoBackup, auto_backup_keep: a.autoBackupKeep }; },
     backup_now: () => (settings.last_backup = "2026-10-17 15:30"),
     close_overlay: () => {},

@@ -65,6 +65,9 @@ pub enum UiEvent {
     Headset(Box<crate::headset::HeadsetStatus>),
     Keyboard(Box<crate::keyboard::KeyboardStatus>),
     Microphone(Box<crate::microphone::Status>),
+    Razer(Box<crate::razer::Status>),
+    FootSwitch(Box<crate::footswitch::Status>),
+    AppProfilesChanged,
     /// New LCD image (960 bytes: 6 pages × 160 columns, bit 0 = top), for
     /// the GUI's live preview.
     LcdFrame(Box<[u8; 960]>),

@@ -163,8 +163,9 @@ const Mouse = {
       this.editSoft = null;
       invoke("delete_mouse_soft", { index: i }).catch((x) => toast(String(x), true));
     });
-    invoke("get_mouse").then((st) => { if (st) this.update(st); }).catch(() => {});
+    const initialStatus = invoke("get_mouse").then((st) => { if (st) this.update(st); }).catch(() => {});
     this.renderTab();
+    return initialStatus;
   },
 
   show(on) {
@@ -734,6 +735,7 @@ const Mouse = {
       tab.querySelector(".mouse-batt").innerHTML = st?.connected && st.battery != null ? BATTERY_ICON(st.battery, st.charging) : "";
       tab.title = st?.connected ? `${st.name} · ${st.battery ?? "?"} %${st.charging ? " · " + t("en charge") : ""}` : t("Souris non détectée");
     }
+    refreshDeviceVisibility();
   },
 
   render() {

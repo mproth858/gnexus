@@ -2,8 +2,7 @@
 
 use windows_sys::Win32::Foundation::{CloseHandle, HWND};
 use windows_sys::Win32::System::Threading::{
-    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-    QueryFullProcessImageNameW,
+    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindowThreadProcessId, InternalGetWindowText,
@@ -60,7 +59,8 @@ pub fn running_apps() -> Vec<ForegroundApp> {
     use windows_sys::Win32::Foundation::LPARAM;
     use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GW_OWNER, GWL_EXSTYLE, GetWindow, GetWindowLongPtrW, IsWindowVisible, WS_EX_TOOLWINDOW,
+        EnumWindows, GW_OWNER, GWL_EXSTYLE, GetWindow, GetWindowLongPtrW, IsWindowVisible,
+        WS_EX_TOOLWINDOW,
     };
 
     unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> i32 {
@@ -100,12 +100,27 @@ pub fn running_apps() -> Vec<ForegroundApp> {
         let mut pid = 0u32;
         // SAFETY: valid out-pointer.
         unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
-        let Some(path) = process_image_path(pid) else { continue };
-        let name = path.rsplit(['\\', '/']).next().unwrap_or_default().to_string();
-        if name.is_empty() || apps.iter().any(|a| a.process_name.eq_ignore_ascii_case(&name)) {
+        let Some(path) = process_image_path(pid) else {
+            continue;
+        };
+        let name = path
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        if name.is_empty()
+            || apps
+                .iter()
+                .any(|a| a.process_name.eq_ignore_ascii_case(&name))
+        {
             continue;
         }
-        apps.push(ForegroundApp { process_name: name, exe_path: Some(path), title, app_id: None });
+        apps.push(ForegroundApp {
+            process_name: name,
+            exe_path: Some(path),
+            title,
+            app_id: None,
+        });
     }
     apps
 }

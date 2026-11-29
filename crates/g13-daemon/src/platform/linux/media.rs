@@ -14,7 +14,9 @@ use zbus::blocking::{Connection, Proxy};
 use zbus::proxy::CacheProperties;
 use zbus::zvariant::OwnedValue;
 
-use crate::platform::{MediaCommand, MediaInfo, MediaProvider, PlatformError, PlatformResult, PlaybackStatus};
+use crate::platform::{
+    MediaCommand, MediaInfo, MediaProvider, PlatformError, PlatformResult, PlaybackStatus,
+};
 
 const PREFIX: &str = "org.mpris.MediaPlayer2.";
 const PATH: &str = "/org/mpris/MediaPlayer2";
@@ -33,7 +35,9 @@ pub struct MprisProvider {
 
 impl std::fmt::Debug for MprisProvider {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MprisProvider").field("current", &self.current).finish()
+        f.debug_struct("MprisProvider")
+            .field("current", &self.current)
+            .finish()
     }
 }
 
@@ -59,8 +63,11 @@ impl MprisProvider {
                 return Err(os(e));
             }
         };
-        let mut players: Vec<String> =
-            names.into_iter().map(|n| n.to_string()).filter(|n| n.starts_with(PREFIX)).collect();
+        let mut players: Vec<String> = names
+            .into_iter()
+            .map(|n| n.to_string())
+            .filter(|n| n.starts_with(PREFIX))
+            .collect();
         players.sort();
         Ok(players)
     }
@@ -88,10 +95,15 @@ impl MprisProvider {
     /// The player to show / control (see the module comment).
     fn pick(&mut self) -> PlatformResult<Option<(String, PlaybackStatus)>> {
         let players = self.players()?;
-        let statuses: Vec<(String, PlaybackStatus)> =
-            players.into_iter().filter_map(|p| self.status(&p).map(|s| (p, s))).collect();
+        let statuses: Vec<(String, PlaybackStatus)> = players
+            .into_iter()
+            .filter_map(|p| self.status(&p).map(|s| (p, s)))
+            .collect();
         let by = |want: PlaybackStatus| statuses.iter().find(|(_, s)| *s == want).cloned();
-        let last = self.current.as_ref().and_then(|c| statuses.iter().find(|(p, _)| p == c).cloned());
+        let last = self
+            .current
+            .as_ref()
+            .and_then(|c| statuses.iter().find(|(p, _)| p == c).cloned());
         let chosen = by(PlaybackStatus::Playing)
             .or(last)
             .or_else(|| by(PlaybackStatus::Paused))
@@ -107,19 +119,25 @@ fn text(meta: &HashMap<String, OwnedValue>, key: &str) -> Option<String> {
         return Some(s);
     }
     // xesam:artist is a list of strings
-    Vec::<String>::try_from(v.try_clone().ok()?).ok().map(|l| l.join(", "))
+    Vec::<String>::try_from(v.try_clone().ok()?)
+        .ok()
+        .map(|l| l.join(", "))
 }
 
 /// Microseconds (`mpris:length` is `x` or, for some players, `t`) → seconds.
 fn micros(v: Option<&OwnedValue>) -> Option<f64> {
     let v = v?;
-    let us = i64::try_from(v).ok().or_else(|| u64::try_from(v).ok().map(|u| u as i64))?;
+    let us = i64::try_from(v)
+        .ok()
+        .or_else(|| u64::try_from(v).ok().map(|u| u as i64))?;
     (us > 0).then_some(us as f64 / 1e6)
 }
 
 impl MediaProvider for MprisProvider {
     fn now_playing(&mut self) -> PlatformResult<Option<MediaInfo>> {
-        let Some((name, status)) = self.pick()? else { return Ok(None) };
+        let Some((name, status)) = self.pick()? else {
+            return Ok(None);
+        };
         let p = self.proxy(&name)?;
         let meta: HashMap<String, OwnedValue> = p.get_property("Metadata").unwrap_or_default();
         let duration_s = micros(meta.get("mpris:length"));

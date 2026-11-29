@@ -20,7 +20,8 @@ use windows::Media::Control::{
 use super::injector::SendInputInjector;
 use crate::keycode::KeyCode;
 use crate::platform::{
-    InputInjector, MediaCommand, MediaInfo, MediaProvider, PlatformError, PlatformResult, PlaybackStatus,
+    InputInjector, MediaCommand, MediaInfo, MediaProvider, PlatformError, PlatformResult,
+    PlaybackStatus,
 };
 
 /// 100-ns ticks between 1601-01-01 (WinRT `DateTime`) and 1970-01-01.
@@ -70,7 +71,9 @@ fn read(session: &Session) -> windows::core::Result<MediaInfo> {
             // the position is a snapshot taken at LastUpdatedTime: move it forward
             if status == PlaybackStatus::Playing {
                 let updated = tl.LastUpdatedTime()?.UniversalTime;
-                let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as i64 / 100)
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos() as i64 / 100)
                     + EPOCH_DIFF_TICKS;
                 if updated > 0 && now > updated {
                     pos += (now - updated) as f64 / 1e7;
