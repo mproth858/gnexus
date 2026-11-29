@@ -9,6 +9,9 @@ use tauri::{AppHandle, async_runtime::Mutex};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_updater::{Update, UpdaterExt};
 
+#[cfg(test)]
+mod release_test;
+
 static INSTALL: Mutex<()> = Mutex::const_new(());
 
 /// Keep release selection and download URLs in Rust. Only a displayed version

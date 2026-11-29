@@ -66,7 +66,8 @@ The generic installer does not contain this personal configuration. Both
 
    ```powershell
    $env:GNEXUS_UPDATE_INSTALLER = (Resolve-Path 'dist/windows/G-Nexus-1.5.0-windows-x64-setup.exe').Path
-   cargo test --locked -p g13-gui --test windows_update -- --ignored
+   $env:PATH = "$env:LOCALAPPDATA\GnexusNagaBuild\release;$env:PATH"
+   cargo test --locked -p g13-gui --bin g13-studio verify_windows_release -- --ignored
    ```
 
    Substitute the release's actual version. The test downloads through Tauri,

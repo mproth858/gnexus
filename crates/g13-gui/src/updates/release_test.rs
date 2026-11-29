@@ -1,5 +1,3 @@
-#![cfg(windows)]
-
 use std::{env, fs, time::Duration};
 use tauri::test::{mock_builder, mock_context, noop_assets};
 use tauri_plugin_updater::UpdaterExt;
@@ -13,7 +11,7 @@ fn verify_windows_release() {
     let bytes =
         fs::read(env::var("GNEXUS_UPDATE_INSTALLER").expect("expected setup path")).unwrap();
     let config: serde_json::Value =
-        serde_json::from_str(include_str!("../tauri.windows.conf.json")).unwrap();
+        serde_json::from_str(include_str!("../../tauri.windows.conf.json")).unwrap();
     tauri::async_runtime::block_on(async {
         for current in ["0.0.0", release] {
             let mut ctx = mock_context(noop_assets());
