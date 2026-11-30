@@ -508,6 +508,14 @@ No upstream driver/source code was incorporated or executed.
 
 ## HAL validation
 
+HAL showed a Windows USB timeout receiving the reply to lighting command
+`0f/02` while SignalRGB was selected. The user saw lighting freeze or go dark
+while the button mappings kept working. In 1.5.1, one missing reply prompts a
+readback of the affected zone. When a retry is needed, G Nexus uses the newest
+colors and preserves confirmed writes to the other zone. A persistent timeout
+appears on the lighting page and the underlying USB error is logged. Behavior
+under this interruption is covered by simulated USB tests.
+
 On 2026-11-05, read-only queries succeeded over wired USB using transaction
 `0x1f`. Firmware returned bytes `2,50`. Zones 4 and 5 returned effect 3 and
 brightness 84/255. Zone 1 did not respond as a supported lighting zone; the

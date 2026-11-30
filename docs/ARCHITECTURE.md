@@ -1554,8 +1554,13 @@ The Windows Raw Input listener sends the Naga's reserved button events directly
 to its action router. A blocked USB feature report therefore leaves keyboard
 and macro delivery running. Wired presence uses the enumerated HID path.
 The wireless receiver requires three consecutive failed health checks to
-declare its mouse unavailable. Lighting retries run independently of button
-restoration.
+declare its mouse unavailable. The lighting worker tracks confirmed brightness
+and color separately for the logo and side panel. If a color write times out,
+it reads back that zone’s static effect. A matching color confirms the write.
+If the result is uncertain, the worker schedules another attempt with the
+current lighting source after 100 ms. Repeated timeouts double the wait up to
+two seconds. Device mode changes and lighting restoration invalidate the cache.
+Lighting retries run independently of button restoration.
 
 After a button write times out, the journal queries the exact button to see
 whether the mouse accepted it. An unconfirmed control change pauses software

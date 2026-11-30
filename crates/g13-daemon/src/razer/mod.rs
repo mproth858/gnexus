@@ -1,6 +1,7 @@
 //! Single Naga V2 Pro HID owner for lighting and opt-in temporary PC controls.
 pub mod config;
 mod controls;
+mod leds;
 pub mod protocol;
 mod recovery;
 use crate::lighting;
@@ -90,14 +91,14 @@ struct Session {
     keys: Option<crate::platform::NagaKeys>,
     pid: u16,
     original: Option<Vec<Original>>,
-    applied: Option<([[u8; 3]; 2], u8)>,
+    applied: leds::Applied,
     controls: controls::Controller,
     journal: recovery::Journal,
     recovered: bool,
     recovery_error: Option<String>,
     health_misses: u8,
     retry_controls: UsbRetry,
-    lighting_timeout: Option<(Instant, String)>,
+    lighting_timeout: Option<leds::Retry>,
 }
 #[derive(Default)]
 struct UsbRetry {
@@ -195,14 +196,14 @@ impl Session {
             self.controls.error = Some(
                 "Cannot listen to the Naga buttons; reconnect the mouse and save controls".into(),
             );
-            self.applied = None;
+            self.applied = leds::Applied::default();
             return false;
         }
         if !blocked && !self.recovered {
             if self.recovery_error.is_none() {
                 // A recovery mode transition can reset lighting even if a later
                 // verification fails. Always resend the selected lighting source.
-                self.applied = None;
+                self.applied = leds::Applied::default();
                 match self
                     .journal
                     .recover(&mut |p| protocol::exchange_delay(dev, p, pause))
@@ -210,7 +211,7 @@ impl Session {
                     Ok(changed) => {
                         self.recovered = true;
                         if changed {
-                            self.applied = None;
+                            self.applied = leds::Applied::default();
                         }
                     }
                     Err(e) => {
@@ -235,7 +236,7 @@ impl Session {
         // Mode changes may reset volatile lighting too. Reapply the current
         // saved/bridge frame after a control transaction or restoration.
         if generation != self.controls.generation {
-            self.applied = None;
+            self.applied = leds::Applied::default();
         }
         changed
     }
@@ -287,29 +288,13 @@ impl Session {
     }
     fn apply(&mut self, colors: [[u8; 3]; 2], brightness: u8, verify: bool) -> Result<(), String> {
         self.claim()?;
-        if self.applied == Some((colors, brightness)) && !verify {
-            return Ok(());
-        }
-        for (index, zone) in ZONES.into_iter().enumerate() {
-            if self.applied.is_none_or(|(_, b)| b != brightness) {
-                self.call(protocol::set_brightness(
-                    0x1f,
-                    zone,
-                    ((brightness as u16 * 255) / 100) as u8,
-                ))?;
-            }
-            self.call(protocol::color(0x1f, zone, colors[index]))?;
-            if verify {
-                let reply = self.call(protocol::effect(0x1f, zone))?;
-                if reply[10] != zone || reply[11] != 1 || reply[15..18] != colors[index] {
-                    return Err("The Naga did not confirm its requested color. Close other lighting software.".into());
-                }
-            }
-        }
-        self.applied = Some((colors, brightness));
-        Ok(())
+        let pause = delay(self.pid);
+        self.applied.apply(colors, brightness, verify, |request| {
+            protocol::exchange_delay(&self.dev, request, pause)
+        })
     }
     fn release(&mut self) -> Result<(), String> {
+        self.applied = leds::Applied::default();
         if let Some(original) = &self.original {
             for (zone, saved) in ZONES.into_iter().zip(original) {
                 self.call(protocol::restore_effect(0x1f, &saved.effect)?)?;
@@ -317,7 +302,6 @@ impl Session {
             }
         }
         self.original = None;
-        self.applied = None;
         Ok(())
     }
     fn saved(&mut self, settings: &Settings, verify: bool) -> Result<(), String> {
@@ -326,6 +310,28 @@ impl Session {
         } else {
             self.release()
         }
+    }
+    fn drive_lighting(&mut self, settings: &Settings, frame: Option<&lighting::Frame>, synapse: bool) -> Result<(), String> {
+        const RETRYING: &str = "Naga lighting timed out. Retrying automatically.";
+        if self.lighting_timeout.as_ref().is_some_and(|r| Instant::now() < r.at) {
+            return Err(RETRYING.into());
+        }
+        let result = if synapse {
+            self.release().and_then(|()| {
+                if settings.enabled || frame.is_some() { Err("Close Razer Synapse to use Naga lighting".into()) } else { Ok(()) }
+            })
+        } else if let Some(frame) = frame {
+            self.apply(frame_colors(settings, frame), settings.brightness, false)
+        } else {
+            self.saved(settings, false)
+        };
+        if let Err(error) = &result && protocol::usb_timeout(error) {
+            if self.lighting_timeout.is_none() { log::warn!("Naga lighting retry: {error}"); }
+            self.lighting_timeout = Some(leds::Retry::after(self.lighting_timeout.as_ref(), Instant::now()));
+            return Err(RETRYING.into());
+        }
+        self.lighting_timeout = None;
+        result
     }
 }
 impl Drop for Session {
@@ -381,7 +387,7 @@ fn find(
                 dev,
                 pid,
                 original: None,
-                applied: None,
+                applied: leds::Applied::default(),
                 controls: controls::Controller::new(injector.clone()),
                 journal: recovery::Journal::new(recovery_path.map(Path::to_owned), identity),
                 recovered: false,
@@ -515,6 +521,7 @@ pub fn spawn(
                     if status.synapse_running { return Err("Close Razer Synapse before controlling Naga lighting".into()); }
                     let device = session.as_mut().ok_or("Wake or connect the Naga V2 Pro")?;
                     device.saved(&next, true)?;
+                    device.lighting_timeout = None;
                     if let Err(error) = shared.save_device(&target.id,|devices|devices.naga=(&next).into()) { let _ = device.saved(&settings, false); return Err(error); }
                     settings = next; status.settings = settings.clone(); Ok(())
                 });
@@ -543,27 +550,15 @@ pub fn spawn(
             } else {status.controls_pending=false;status.controls_active=false;status.active_profile=None;status.dpi=None;}
             let frame = lighting::hub().frame(lighting::Device::Razer);
             let result = if let Some(device) = session.as_mut() {
-                if let Some((until, error))=&device.lighting_timeout && Instant::now() < *until {
-                    Err(error.clone())
-                } else if status.synapse_running { device.release().and_then(|()| {
-                    if settings.enabled || frame.is_some() { Err("Close Razer Synapse to use Naga lighting".into()) } else { Ok(()) }
-                }) }
-                else if let Some(frame) = frame {
-                    device.apply(frame_colors(&settings, &frame), settings.brightness, false)
-                } else { device.saved(&settings, false) }
+                device.drive_lighting(&settings, frame.as_ref(), status.synapse_running)
             } else if settings.enabled || frame.is_some() { Err("Wake or connect the Naga V2 Pro".into()) }
             else { Ok(()) };
             lighting::hub().report(lighting::Device::Razer, &result);
             if let Err(error) = result {
                 runtime_error = true; status.error = true; status.message = Some(error.clone());
-                if protocol::usb_timeout(&error) {
-                    if let Some(s) = &mut session && s.lighting_timeout.as_ref().is_none_or(|(until,_)| Instant::now()>=*until) {
-                        s.applied=None;
-                        s.lighting_timeout=Some((Instant::now()+Duration::from_secs(2),error));
-                    }
-                } else if !status.synapse_running && let Some(s)=session.take() {pending_controls=Some(s.detach(injector.clone(),true));}
+                if !status.synapse_running && session.as_ref().is_some_and(|s|s.lighting_timeout.is_none())
+                    && let Some(s)=session.take() {pending_controls=Some(s.detach(injector.clone(),true));}
             } else if runtime_error {
-                if let Some(s)=&mut session { s.lighting_timeout=None; }
                 runtime_error = false;
                 status.error = false; status.message = None;
             }
