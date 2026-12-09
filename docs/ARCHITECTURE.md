@@ -226,6 +226,9 @@ Un seul processus, comme LGS : la fenêtre, l'icône de notification et le `Runt
 qui continue de piloter le G13 quand la fenêtre est cachée. `g13d` reste le mode sans interface
 (service Linux à terme). Les deux ne doivent pas tourner en même temps (un seul propriétaire du G13) ;
 l'application refuse elle-même une deuxième instance (plugin single-instance).
+Le runtime matériel et le journal démarrent dans le setup de l'instance principale,
+après l'initialisation du plugin. Sous Windows, un mutex de démarrage sérialise
+l'enregistrement de la fenêtre de renvoi, y compris lors de deux lancements simultanés.
 
 - **Modèle édité = le fichier de profil.** L'UI lit/écrit `FileDto` (même structure que le TOML,
   en JSON) ; chaque enregistrement passe par `from_dto` (même validation que le daemon), puis le

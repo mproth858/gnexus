@@ -508,6 +508,14 @@ No upstream driver/source code was incorporated or executed.
 
 ## HAL validation
 
+On 2026-12-08, HAL reported a wired button-control timeout in 1.5.0. Its log
+showed a second runtime trying to bind the lighting command port while the
+installed instance owned it. USB reads of a button assignment (`02/8c`) and
+the DPI-stage table (`04/86`) also timed out. Starting with 1.5.2, a second
+GUI launch forwards to the existing window before logging or device startup.
+Two concurrent launches of the 1.5.2 executable on HAL exited successfully
+while the original process and its existing log contents were preserved.
+
 HAL showed a Windows USB timeout receiving the reply to lighting command
 `0f/02` while SignalRGB was selected. The user saw lighting freeze or go dark
 while the button mappings kept working. In 1.5.1, one missing reply prompts a

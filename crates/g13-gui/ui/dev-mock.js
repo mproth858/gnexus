@@ -189,7 +189,7 @@
     backup_now: () => (settings.last_backup = "2026-10-17 15:30"),
     close_overlay: () => {},
     open_profiles_dir: () => {},
-    app_version: () => "1.5.1",
+    app_version: () => "1.5.2",
     check_update: () => new URLSearchParams(location.search).get("update"),
     install_update: () => {},
     open_link: ({ which }) => { console.log("open_link", which); },

@@ -1526,14 +1526,12 @@ fn main() {
         if let Err(error) = &result { eprintln!("{error}"); }
         std::process::exit(if result.is_ok() { 0 } else { 1 });
     }
-    init_logging();
-
-    let args: Vec<String> = std::env::args().collect();
-    let has = |f: &str| args.iter().any(|a| a == f);
+    let has = |f: &str| command_args.iter().any(|a| a == f);
     let autostarted = has("--autostart");
     // settings live next to the default profile directory (read before the
     // runtime starts: they carry the overlay key)
-    let settings_path = Settings::path(g13_daemon::profiles::store::default_dir().as_deref());
+    let profiles_dir = g13_daemon::profiles::store::default_dir();
+    let settings_path = Settings::path(profiles_dir.as_deref());
     let settings = Settings::load(settings_path.as_deref());
     let opts = RuntimeOptions {
         dry_run: has("--dry-run"),
@@ -1548,24 +1546,12 @@ fn main() {
         dry_run: opts.dry_run,
         ..Status::default()
     }));
-    let (runtime, ui_rx) = match Runtime::start(opts) {
-        Ok((rt, rx)) => (Some(rt), Some(rx)),
-        Err(e) => {
-            log::error!("{e}");
-            status.lock().unwrap().error = Some(e);
-            (None, None)
-        }
-    };
-    let profiles_dir = runtime
-        .as_ref()
-        .and_then(|r| r.profiles_dir().map(PathBuf::from))
-        .or_else(g13_daemon::profiles::store::default_dir);
     let start_hidden = autostarted && settings.start_minimized;
 
     let initial_ui_lang = settings.language.clone().unwrap_or_else(|| "en".into());
     let state = AppState {
         game_catalog: Mutex::new(None),
-        runtime: Mutex::new(runtime),
+        runtime: Mutex::new(None),
         profiles_dir,
         status: status.clone(),
         settings: Mutex::new(settings),
@@ -1584,6 +1570,9 @@ fn main() {
         .plugin(tauri_plugin_dialog::init());
     #[cfg(windows)]
     let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+    #[cfg(windows)]
+    let startup_guard = g13_daemon::platform::windows::lock_gui_startup()
+        .expect("failed to coordinate G Nexus startup");
     let app = builder
         .manage(state)
         .invoke_handler(tauri::generate_handler![
@@ -1673,6 +1662,20 @@ fn main() {
             open_backups_dir,
         ])
         .setup(move |app| {
+            // Only the primary instance reaches setup. A second launch must
+            // never open the recovery journal, claim HID, or truncate studio.log.
+            init_logging();
+            let ui_rx = match Runtime::start(opts) {
+                Ok((runtime, rx)) => {
+                    *app.state::<AppState>().runtime.lock().unwrap() = Some(runtime);
+                    Some(rx)
+                }
+                Err(error) => {
+                    log::error!("{error}");
+                    status.lock().unwrap().error = Some(error);
+                    None
+                }
+            };
             // The "start with Windows" entry stores the exe path: re-register it so it
             // follows the installed exe (e.g. after an update or a move). Not in debug
             // builds, so a dev build never hijacks the installed one's entry.
@@ -1745,6 +1748,8 @@ fn main() {
         })
         .build(tauri::generate_context!())
         .expect("failed to build the Tauri app");
+    #[cfg(windows)]
+    drop(startup_guard);
 
     app.run(|app, event| {
         // last window closed: stay in the tray if so chosen ("Quitter" passes a code)
