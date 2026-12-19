@@ -259,6 +259,18 @@ pub struct Plan {
     pub specials: BTreeMap<KeyCode, String>,
     pub sources: BTreeMap<KeyCode, u8>,
 }
+
+impl Plan {
+    fn route_button(&mut self, id: u8, action: Action) -> Option<KeyCode> {
+        let key = *TRIGGERS.get(self.assignments.len())?;
+        let HidUsage::Key(usage) = key.hid() else { unreachable!() };
+        self.records.insert(id, keyboard(0, usage));
+        self.sources.insert(key, id);
+        self.assignments.insert(key, action);
+        Some(key)
+    }
+}
+
 pub fn plan(profile: &Profile, plate: u8) -> Result<Plan, String> {
     let macros = profile
         .macros
@@ -278,6 +290,7 @@ pub fn plan(profile: &Profile, plate: u8) -> Result<Plan, String> {
         specials: BTreeMap::new(),
         sources: BTreeMap::new(),
     };
+    let mut side_shortcuts = Vec::new();
     for (&id, binding) in &profile.buttons {
         // Defend against profiles constructed in memory as well as old files.
         if id == SCROLL_MODE_BUTTON {
@@ -317,17 +330,27 @@ pub fn plan(profile: &Profile, plate: u8) -> Result<Plan, String> {
         }
         if let Some(record) = native(binding) {
             p.records.insert(id, record);
+            // A native modifier report can outlive the thumb button. Use a
+            // modifier-free trigger so the player owns both edges of the chord.
+            if cfg!(windows) && !TOP_BUTTONS.contains(&id)
+                && record[0] == 2 && record[2] != 0 && record[3] != 0
+            {
+                side_shortcuts.push((id, action));
+            }
             continue;
         }
-        let key=*TRIGGERS.get(p.assignments.len()).ok_or("A Naga profile supports at most 12 software actions per side plate; simple keys and mouse buttons do not use this limit")?;
-        let HidUsage::Key(usage) = key.hid() else {
-            unreachable!()
-        };
-        p.records.insert(id, keyboard(0, usage));
-        p.sources.insert(key, id);
-        p.assignments.insert(key, action);
+        let key = p.route_button(id, action).ok_or(
+            "A Naga profile supports at most 12 software actions per side plate; simple keys and mouse buttons do not use this limit"
+        )?;
         if let Some(Binding::Special { special }) = binding {
             p.specials.insert(key, special.clone());
+        }
+    }
+    // Macros and DPI/profile actions need their existing trigger numbers.
+    // Preserve native bindings for any excess shortcuts in older full profiles.
+    for (id, action) in side_shortcuts {
+        if p.route_button(id, action).is_none() {
+            break;
         }
     }
     Ok(p)
@@ -336,6 +359,49 @@ pub fn plan(profile: &Profile, plate: u8) -> Result<Plan, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn all_twelve_modified_side_keys_have_balanced_releases_in_windows() {
+        use crate::platform::mock::{Injected, RecordingInjector};
+        use std::sync::Arc;
+
+        let mut profile = Profile::default();
+        let keys = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "Minus", "Equal"];
+        for (index, key) in keys.iter().enumerate() {
+            profile.buttons.insert(
+                0x40 + index as u8,
+                Some(Binding::Action(ActionDto::Chord(format!("LeftCtrl+{key}")))),
+            );
+        }
+        profile.buttons.insert(3, Some(Binding::Action(ActionDto::Chord("Tab".into()))));
+        let plan = plan(&profile, 3).unwrap();
+        assert_eq!(plan.records[&3], keyboard(0, 0x2b));
+        let recorder = Arc::new(RecordingInjector::new());
+        let mut player = crate::remap::Player::new(recorder.clone());
+        player.configure(plan.assignments);
+        for (index, trigger) in TRIGGERS.into_iter().enumerate() {
+            assert_eq!(plan.records[&(0x40 + index as u8)], keyboard(0, 0x68 + index as u8));
+            let number = KeyCode::parse(keys[index]).unwrap();
+            player.event(trigger, true);
+            player.event(trigger, false);
+            assert_eq!(recorder.take(), [
+                Injected::Key(KeyCode::LeftCtrl, true),
+                Injected::Key(number, true),
+                Injected::Key(number, false),
+                Injected::Key(KeyCode::LeftCtrl, false),
+            ]);
+        }
+        player.event(KeyCode::F14, true);
+        player.configure(Default::default());
+        assert_eq!(recorder.take().last(), Some(&Injected::Key(KeyCode::LeftCtrl, false)));
+        // A full trigger pool still accepts existing profiles with a top macro.
+        profile.buttons.insert(3, Some(Binding::Special { special: "dpi_up".into() }));
+        let mixed = super::plan(&profile, 3).unwrap();
+        assert_eq!(mixed.specials[&KeyCode::F13], "dpi_up");
+        assert_eq!(mixed.assignments.len(), 12);
+        assert_eq!(mixed.records[&0x4b], keyboard(1, 0x2e));
+    }
+
     #[test]
     fn legacy_scroll_mode_overrides_do_not_disable_valid_mappings() {
         // Older files/backup imports and IPC saves can contain any binding here.
@@ -365,7 +431,8 @@ mod tests {
                     assert_eq!(plan.records[&3], keyboard(0, 0x2b));
                     assert!(!plan.records.contains_key(&SCROLL_MODE_BUTTON));
                 }
-                assert_eq!(plan(profile, 3).unwrap().records[&0x40], keyboard(1, 0x1e));
+                let side = plan(profile, 3).unwrap().records[&0x40];
+                assert_eq!(side, if cfg!(windows) { keyboard(0, 0x68) } else { keyboard(1, 0x1e) });
             }
             let saved = serde_json::to_value(&controls).unwrap();
             assert!(
@@ -405,7 +472,7 @@ mod tests {
         }
     }
     #[test]
-    fn named_game_commands_use_native_keys_without_a_custom_macro() {
+    fn named_game_commands_preserve_the_chord_without_a_custom_macro() {
         let mut p = Profile {
             game_catalog_id: Some("ghub-stock:wow".into()),
             ..Default::default()
@@ -420,13 +487,18 @@ mod tests {
         let saved = serde_json::to_string(&p).unwrap();
         let restored: Profile = serde_json::from_str(&saved).unwrap();
         let bindings = plan(&restored, 3).unwrap();
-        assert_eq!(bindings.records[&0x40], keyboard(0x10, 0x1e));
-        assert!(bindings.assignments.is_empty());
+        assert_eq!(native(&restored.buttons[&0x40]), Some(keyboard(0x10, 0x1e)));
+        if cfg!(windows) {
+            assert_eq!(bindings.records[&0x40], keyboard(0, 0x68));
+            assert!(matches!(&bindings.assignments[&KeyCode::F13], Action::Key(k) if k.to_string() == "RightCtrl+1"));
+        } else {
+            assert!(bindings.assignments.is_empty());
+        }
         assert!(restored.macros.is_empty());
         assert!(saved.contains("Pet Attack"));
     }
     #[test]
-    fn windows_and_browser_shortcuts_use_native_press_and_release_bindings() {
+    fn windows_and_browser_shortcuts_keep_their_native_fallback() {
         let mut profile = Profile::default();
         for (name, keys, modifier, usage) in [
             ("Back", "LeftAlt+Left", 4, 0x50), ("Forward", "LeftAlt+Right", 4, 0x4f),
@@ -437,9 +509,14 @@ mod tests {
             profile.buttons.insert(0x40, Some(Binding::Action(ActionDto::GameCommand {
                 command: name.into(), keys: keys.into(),
             })));
+            assert_eq!(native(&profile.buttons[&0x40]), Some(keyboard(modifier, usage)), "{name}");
             let result = plan(&profile, 3).unwrap();
-            assert_eq!(result.records[&0x40], keyboard(modifier, usage), "{name}");
-            assert!(result.assignments.is_empty());
+            if cfg!(windows) && modifier != 0 {
+                assert!(matches!(&result.assignments[&KeyCode::F13], Action::Key(k) if k.to_string() == keys));
+            } else {
+                assert_eq!(result.records[&0x40], keyboard(modifier, usage));
+                assert!(result.assignments.is_empty());
+            }
         }
     }
     #[test]
@@ -480,8 +557,9 @@ mod tests {
             }),
         );
         let a = plan(&p, 3).unwrap();
-        assert_eq!(a.records[&0x40], keyboard(1, 6));
-        assert_eq!(a.assignments.len(), 1);
+        assert_eq!(a.specials[&KeyCode::F13], "profile_next");
+        assert_eq!(a.records[&0x40], if cfg!(windows) { keyboard(0, 0x69) } else { keyboard(1, 6) });
+        assert_eq!(a.assignments.len(), if cfg!(windows) { 2 } else { 1 });
         assert!(!a.records.contains_key(&0x50));
         let b = plan(&p, 4).unwrap();
         assert_eq!(b.records.len(), 1);

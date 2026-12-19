@@ -256,9 +256,16 @@ impl<R: Routing> Controller<R> {
         if self.snapshot.dpi.is_some() && self.waiting_for_usb() {
             p::ensure_normal_mode(io)?;
         }
+        // Release host shortcuts before a potentially slow snapshot read when
+        // switching profiles. A held Ctrl must not follow focus into another app.
+        if self.host_actions {
+            self.quiet()?;
+        }
         self.snapshot
             .capture(io, &plan, profile.polling.is_some())?;
-        self.quiet()?;
+        if !self.host_actions {
+            self.quiet()?;
+        }
         if !self.snapshot.buttons.is_empty() {
             io(p::set_mode(true))?;
             io(p::set_mode(false))?;
@@ -828,7 +835,8 @@ mod tests {
         assert_eq!(mouse.buttons[&3], [0; 7]);
         assert_eq!(mouse.dpi, [800, 900]);
         assert!(binding_writes.contains(&(3, config::keyboard(0, 0x2b).to_vec())));
-        assert!(binding_writes.contains(&(0x40, config::keyboard(1, 0x1e).to_vec())));
+        let expected = if cfg!(windows) { config::keyboard(0, 0x68) } else { config::keyboard(1, 0x1e) };
+        assert!(binding_writes.contains(&(0x40, expected.to_vec())));
     }
 
     #[test]

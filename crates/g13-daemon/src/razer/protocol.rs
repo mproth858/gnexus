@@ -341,7 +341,9 @@ fn exchange_retry(
 ) -> Result<Report, String> {
     // A repeated read or volatile DPI value is idempotent. Never resend a
     // persistent binding, mode transition, polling/lighting or macro command.
-    let safe = request[8] & 0x80 != 0
+    // The optional plate poll has its own schedule. A second synchronous
+    // attempt here could hold up a profile switch for another USB timeout.
+    let safe = (request[8] & 0x80 != 0 && request[7..9] != [0, 0xb9])
         || (request[7] == 4 && [5, 6].contains(&request[8]) && request[9] == 0);
     for index in 0..2 {
         match attempt() {
@@ -470,8 +472,9 @@ mod tests {
         assert!(error.contains("retry exhausted"));
     }
     #[test]
-    fn uncertain_persistent_writes_and_permanent_failures_are_not_replayed() {
+    fn plate_polls_uncertain_writes_and_permanent_failures_are_not_replayed() {
         for request in [
+            side_plate(),
             set_button(0x41, [2, 2, 0, 0x69, 0, 0, 0]),
             set_mode(false),
             set_brightness(0x1f, 4, 255),

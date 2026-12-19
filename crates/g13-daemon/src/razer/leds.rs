@@ -62,15 +62,21 @@ fn static_color(reply: &p::Report, zone: u8, color: [u8; 3]) -> bool {
 pub(super) struct Retry {
     pub at: Instant,
     delay: Duration,
+    pub message: String,
 }
 impl Retry {
-    pub(super) fn after(previous: Option<&Self>, now: Instant) -> Self {
+    pub(super) fn after(previous: Option<&Self>, now: Instant, error: String) -> Self {
         let delay = previous.map_or(Duration::from_millis(100), |last| {
             (last.delay * 2).min(Duration::from_secs(2))
         });
         Self {
             at: now + delay,
             delay,
+            message: if p::usb_timeout(&error) {
+                "Naga lighting timed out. Retrying automatically.".into()
+            } else {
+                error
+            },
         }
     }
 }
@@ -132,9 +138,11 @@ mod tests {
         let now = Instant::now();
         let mut retry = None;
         for ms in [100, 200, 400, 800, 1600, 2000, 2000] {
-            retry = Some(Retry::after(retry.as_ref(), now));
+            retry = Some(Retry::after(retry.as_ref(), now, TIMEOUT.into()));
             assert_eq!(retry.as_ref().unwrap().at, now + Duration::from_millis(ms));
         }
-        assert_eq!(Retry::after(None, now).at, now + Duration::from_millis(100));
+        assert_eq!(Retry::after(None, now, TIMEOUT.into()).at, now + Duration::from_millis(100));
+        let busy = Retry::after(None, now, "Razer device is busy".into());
+        assert_eq!(busy.message, "Razer device is busy");
     }
 }

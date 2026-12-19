@@ -350,7 +350,7 @@ utilisateur (`%LOCALAPPDATA%\G13 Studio`, sans droits administrateur), menu Dém
 dans « Applications installées » ; les profils (`%APPDATA%\g13d\config\profiles`) ne sont pas touchés.
 
 Comportement de la version release :
-- pas de console ; journal dans `%APPDATA%\g13d\config\studio.log` (réécrit à chaque lancement) ;
+- pas de console ; journal dans `%APPDATA%\g13d\config\studio.log`, session précédente dans `studio.previous.log` ;
 - « Lancer au démarrage » : l'entrée est réenregistrée à chaque lancement pour pointer vers l'exe
   installé (une version de développement ne la modifie jamais) ;
 - Logitech Gaming Software (`LCore.exe`) détecté toutes les 15 s : bandeau d'avertissement avec
@@ -1351,8 +1351,8 @@ and scroll mode can be inspected and keep their original assignments.
 G915 G-keys, regular-key overrides and Naga buttons share a **Shortcuts** picker
 for named Windows editing and browser actions. It resolves letter shortcuts
 against the selected keyboard layout and stores the existing named-chord
-representation. The G915 engine and remapper play the chord, and the Naga uses
-its ordinary native keyboard binding.
+representation. The G915 engine and remapper play the chord. The Naga uses
+the same assignment rules for named commands and manually entered shortcuts.
 
 G915 bank-only switches keep the current G/M input session and its queued
 reports while applying changed lighting and updating the M indicator. The
@@ -1361,9 +1361,13 @@ is still held. It releases held outputs before switching assignments and keeps
 the physical G-key mask until release. Opening an assignment picker pins the
 edit draft through physical bank notifications and periodic status updates.
 
-`razer::controls` owns a recovery snapshot and remapping service. Ordinary keys
-with modifiers and mouse buttons use persistent live-table-1 firmware bindings.
-Complex actions allocate up to twelve F13–F24 triggers per active plate. The
+`razer::controls` owns a recovery snapshot and remapping service. Plain keys,
+standalone modifiers and mouse buttons use live-table-1 firmware bindings.
+Complex actions allocate up to twelve F13–F24 triggers per active plate.
+On Windows, side-button shortcuts that combine a modifier with another key
+take the remaining triggers in button order. This lets the software release
+Ctrl when the thumb button goes up, a profile changes, or the mouse disconnects.
+Shortcuts beyond that capacity retain their native firmware assignments. The
 Windows remapper suppresses their legacy delivery and uses its existing `Player` for macros and
 reference-counted output ownership. An optional observer sends DPI/profile
 actions back to the sole HID owner. It also notifies the worker when recording
@@ -1563,7 +1567,11 @@ it reads back that zone’s static effect. A matching color confirms the write.
 If the result is uncertain, the worker schedules another attempt with the
 current lighting source after 100 ms. Repeated timeouts double the wait up to
 two seconds. Device mode changes and lighting restoration invalidate the cache.
-Lighting retries run independently of button restoration.
+Other lighting errors also retry separately. Only connection health checks
+and transport handoffs can detach the button session. Automatic plate checks
+run on discovery, then every ten seconds once the plate is known. A failed
+poll keeps the last plate and backs off for thirty seconds. Manual plate
+selection skips these polls.
 
 After a button write times out, the journal queries the exact button to see
 whether the mouse accepted it. An unconfirmed control change pauses software

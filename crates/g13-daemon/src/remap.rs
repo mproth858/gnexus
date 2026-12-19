@@ -323,6 +323,21 @@ impl Player {
         self.assignments = assignments;
     }
 
+    fn release_chord(&self, keys: &[KeyCode]) -> PlatformResult {
+        let mut failure = None;
+        for &key in keys.iter().rev() {
+            // A failed character up must never skip the modifier ups. The
+            // counted injector retains ownership if the OS rejects a release.
+            if let Err(error) = self.injector.key(key, false) {
+                log::warn!("Retrying a failed shortcut release: {error}");
+                if let Err(retry) = self.injector.key(key, false) {
+                    failure = Some(retry);
+                }
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
     pub fn event(&mut self, source: KeyCode, down: bool) {
         let Some(action) = self.assignments.get(&source).cloned() else {
             return;
@@ -347,14 +362,18 @@ impl Player {
                     .last()
                     .map_or(Ok(()), |k| self.injector.inner.key(*k, true))
             }
+            Action::Key(chord) if !down => self.release_chord(chord.keys()),
             Action::Key(chord) => {
-                let keys: Vec<_> = if down {
-                    chord.keys().to_vec()
-                } else {
-                    chord.keys().iter().rev().copied().collect()
-                };
-                keys.into_iter()
-                    .try_for_each(|key| self.injector.key(key, down))
+                let mut result = Ok(());
+                for (i, &key) in chord.keys().iter().enumerate() {
+                    if let Err(error) = self.injector.key(key, true) {
+                        self.held.remove(&source);
+                        let _ = self.release_chord(&chord.keys()[..i]);
+                        result = Err(error);
+                        break;
+                    }
+                }
+                result
             }
             Action::MouseButton(button) if !repeat => self.injector.mouse_button(button, down),
             Action::Wheel { delta, horizontal } if down => {
@@ -461,6 +480,34 @@ mod tests {
 
     fn assignments(json: &str) -> Assignments {
         compile(&serde_json::from_str(json).unwrap(), &IndexMap::new()).unwrap()
+    }
+
+    #[test]
+    fn a_failed_digit_press_or_release_cannot_strand_ctrl() {
+        struct FailDigit {
+            events: RecordingInjector,
+            fail_down: bool,
+        }
+        impl InputInjector for FailDigit {
+            fn key(&self, key: KeyCode, down: bool) -> PlatformResult {
+                if key == KeyCode::Digit2 && down == self.fail_down {
+                    return Err(crate::platform::PlatformError::Os("simulated failure".into()));
+                }
+                self.events.key(key, down)
+            }
+            fn mouse_button(&self, _: MouseButton, _: bool) -> PlatformResult { unreachable!() }
+            fn mouse_wheel(&self, _: i32, _: bool) -> PlatformResult { unreachable!() }
+            fn mouse_move(&self, _: i32, _: i32) -> PlatformResult { unreachable!() }
+        }
+        for fail_down in [true, false] {
+            let recorder = Arc::new(FailDigit { events: RecordingInjector::new(), fail_down });
+            let mut player = Player::new(recorder.clone());
+            player.configure(assignments(r#"{"F14":"Ctrl+2"}"#));
+            player.event(KeyCode::F14, true);
+            player.event(KeyCode::F14, false);
+            assert!(!player.injector.ownership.output_held(KeyCode::LeftCtrl));
+            assert_eq!(recorder.events.take().last(), Some(&Injected::Key(KeyCode::LeftCtrl, false)));
+        }
     }
 
     #[test]

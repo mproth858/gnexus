@@ -98,7 +98,8 @@ struct Session {
     recovery_error: Option<String>,
     health_misses: u8,
     retry_controls: UsbRetry,
-    lighting_timeout: Option<leds::Retry>,
+    lighting_retry: Option<leds::Retry>,
+    next_plate_check: Instant,
 }
 #[derive(Default)]
 struct UsbRetry {
@@ -153,6 +154,26 @@ impl Session {
     fn call(&self, p: protocol::Report) -> Result<protocol::Report, String> {
         protocol::exchange_delay(&self.dev, p, delay(self.pid))
     }
+    fn check_plate(&mut self, controls: &config::Controls) {
+        if !controls.enabled || controls.plate != 0 || self.retry_controls.at.is_some()
+            || (self.controls.plate != 0 && Instant::now() < self.next_plate_check)
+        {
+            return;
+        }
+        let result = self.call(protocol::side_plate());
+        let delay = match result {
+            Ok(reply) if [1, 3, 4].contains(&reply[9]) => {
+                self.controls.plate = reply[9];
+                Duration::from_secs(10)
+            }
+            Err(error) => {
+                log::warn!("Naga side plate check failed: {error}");
+                Duration::from_secs(30)
+            }
+            _ => Duration::from_secs(10),
+        };
+        self.next_plate_check = Instant::now() + delay;
+    }
     fn controls_tick(
         &mut self, config: &mut config::Controls, profile_index:usize, blocked:bool,
     ) -> bool {
@@ -184,11 +205,10 @@ impl Session {
         } else {
             config.plate
         };
-        let needs_keys = config.enabled
-            && !blocked
+        if config.enabled && !blocked && self.keys.as_ref().is_none_or(|k| !k.alive())
             && config::plan(&config.profiles[profile_index], plate)
-                .is_ok_and(|plan| !plan.assignments.is_empty());
-        if needs_keys && self.keys.as_ref().is_none_or(|k| !k.alive()) {
+                .is_ok_and(|plan| !plan.assignments.is_empty())
+        {
             let journal = &mut self.journal;
             let _ = self.controls.release(&mut |p| {
                 journal.transact(&mut |r| protocol::exchange_delay(dev, r, pause), p)
@@ -312,9 +332,10 @@ impl Session {
         }
     }
     fn drive_lighting(&mut self, settings: &Settings, frame: Option<&lighting::Frame>, synapse: bool) -> Result<(), String> {
-        const RETRYING: &str = "Naga lighting timed out. Retrying automatically.";
-        if self.lighting_timeout.as_ref().is_some_and(|r| Instant::now() < r.at) {
-            return Err(RETRYING.into());
+        if let Some(retry) = &self.lighting_retry
+            && Instant::now() < retry.at && !synapse
+        {
+            return Err(retry.message.clone());
         }
         let result = if synapse {
             self.release().and_then(|()| {
@@ -325,13 +346,29 @@ impl Session {
         } else {
             self.saved(settings, false)
         };
-        if let Err(error) = &result && protocol::usb_timeout(error) {
-            if self.lighting_timeout.is_none() { log::warn!("Naga lighting retry: {error}"); }
-            self.lighting_timeout = Some(leds::Retry::after(self.lighting_timeout.as_ref(), Instant::now()));
-            return Err(RETRYING.into());
+        if synapse {
+            self.lighting_retry = None;
+            return result;
         }
-        self.lighting_timeout = None;
-        result
+        // A busy or corrupt lighting reply must never reload the live button
+        // table. Only the independent connection checks may detach a session.
+        match result {
+            Err(error) => {
+                if self.lighting_retry.is_none() {
+                    log::warn!("Naga lighting retry: {error}");
+                }
+                let retry = leds::Retry::after(self.lighting_retry.as_ref(), Instant::now(), error);
+                let message = retry.message.clone();
+                self.lighting_retry = Some(retry);
+                Err(message)
+            }
+            Ok(()) => {
+                if self.lighting_retry.take().is_some() {
+                    log::info!("Naga lighting recovered");
+                }
+                Ok(())
+            }
+        }
     }
 }
 impl Drop for Session {
@@ -381,7 +418,8 @@ fn find(
                 path: info.path().to_owned(),
                 health_misses: 0,
                 retry_controls: UsbRetry::default(),
-                lighting_timeout: None,
+                lighting_retry: None,
+                next_plate_check: Instant::now(),
                 dpi_inputs: crate::platform::naga_notifications(api, &dev, pid),
                 keys: None, // attached to the selected controller after handoff
                 dev,
@@ -471,9 +509,10 @@ pub fn spawn(
                         s.controls=controls; s.original=original;
                     }
                 }
-                if let Some(s)=&mut session && s.health_misses==0
-                    && let Ok(reply)=s.call(protocol::side_plate()) && [1,3,4].contains(&reply[9]) {s.controls.plate=reply[9];}
                 if let Some(s)=&mut session {
+                    if s.health_misses == 0 && !status.synapse_running {
+                        s.check_plate(&settings.controls);
+                    }
                     if s.keys.as_ref().is_none_or(|k|!k.alive()) {
                         s.keys=None;
                         s.keys=crate::platform::NagaKeys::start(api,&s.dev,s.pid,s.controls.input_handler()).map_err(|e|log::warn!("{e}")).ok();
@@ -521,7 +560,7 @@ pub fn spawn(
                     if status.synapse_running { return Err("Close Razer Synapse before controlling Naga lighting".into()); }
                     let device = session.as_mut().ok_or("Wake or connect the Naga V2 Pro")?;
                     device.saved(&next, true)?;
-                    device.lighting_timeout = None;
+                    device.lighting_retry = None;
                     if let Err(error) = shared.save_device(&target.id,|devices|devices.naga=(&next).into()) { let _ = device.saved(&settings, false); return Err(error); }
                     settings = next; status.settings = settings.clone(); Ok(())
                 });
@@ -556,8 +595,6 @@ pub fn spawn(
             lighting::hub().report(lighting::Device::Razer, &result);
             if let Err(error) = result {
                 runtime_error = true; status.error = true; status.message = Some(error.clone());
-                if !status.synapse_running && session.as_ref().is_some_and(|s|s.lighting_timeout.is_none())
-                    && let Some(s)=session.take() {pending_controls=Some(s.detach(injector.clone(),true));}
             } else if runtime_error {
                 runtime_error = false;
                 status.error = false; status.message = None;

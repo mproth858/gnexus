@@ -1387,8 +1387,8 @@ fn forward_events(app: AppHandle, rx: std::sync::mpsc::Receiver<UiEvent>, status
         .expect("spawn event forwarder");
 }
 
-/// Release builds have no console: log to `<config>/g13d/config/studio.log`
-/// (overwritten at each start).
+/// Retain the preceding session so restarting after an input failure keeps
+/// the evidence. Only the primary instance calls this.
 fn init_logging() {
     let mut b = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
     b.format_timestamp_millis();
@@ -1399,11 +1399,19 @@ fn init_logging() {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        if let Ok(f) = std::fs::File::create(&path) {
+        if let Ok(f) = open_session_log(&path) {
             b.target(env_logger::Target::Pipe(Box::new(f)));
         }
     }
     b.init();
+}
+
+fn open_session_log(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    if path.metadata().is_ok_and(|info| info.len() > 0) {
+        // Append if a reader has locked the old log against renaming.
+        let _ = std::fs::rename(path, path.with_extension("previous.log"));
+    }
+    std::fs::OpenOptions::new().create(true).append(true).open(path)
 }
 
 /// G Nexus's audio effect (equalizer), built by build.rs; written to disk when installed.

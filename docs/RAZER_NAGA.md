@@ -508,6 +508,22 @@ No upstream driver/source code was incorporated or executed.
 
 ## HAL validation
 
+On 2026-12-19, the user reproduced a lingering Ctrl in WoW on 1.5.2.
+Tapping left Ctrl restored plain 2 on the G915. Pressing and releasing
+Naga Side 2 made the next G915 2 act as Ctrl+2 again. The G915 had no
+regular-key overrides. The WoW profile used twelve native Ctrl shortcuts.
+The post-restart log also showed intermittent side-plate USB timeouts.
+
+The Windows 1.5.3-1 preview routes these twelve shortcuts through unmodified
+F13–F24 triggers. HAL confirmed the WoW profile at 6400 DPI on the wired
+12-button plate. After tapping and releasing Side 2, the user confirmed
+Ctrl+2 from the Naga, plain 2 from the G915 and G13 G2, and the in-game
+menu on Esc. All twelve press/release sequences and cleanup during a profile
+change also passed simulated tests. A subsequent switch back into WoW timed
+out reading a button (`02/8c`) and automatically recovered at 6400 DPI eight
+seconds after the failed retry. The original pre-restart log was unavailable,
+so the cause of the initial USB interruption remains open.
+
 On 2026-12-08, HAL reported a wired button-control timeout in 1.5.0. Its log
 showed a second runtime trying to bind the lighting command port while the
 installed instance owned it. USB reads of a button assignment (`02/8c`) and
