@@ -261,6 +261,55 @@ pub struct Plan {
 }
 
 impl Plan {
+    /// Keep the verified trigger table when returning to the stock number row.
+    /// Only accept exact, unmodified originals for the corresponding 12-key
+    /// slots. A different plate, native macro, disabled button or trigger
+    /// collision must still go through the normal hardware transaction.
+    pub(super) fn reuse_buttons(
+        &mut self,
+        plate: u8,
+        live: &BTreeMap<u8, Record>,
+        originals: &BTreeMap<u8, Record>,
+    ) -> bool {
+        if self.records.iter().any(|(id, r)| live.get(id) != Some(r)) {
+            return false;
+        }
+        let mut stock = Vec::new();
+        for (&id, &record) in live {
+            if self.records.contains_key(&id) {
+                continue;
+            }
+            if !cfg!(windows) || plate != 3 || !(0x40..=0x4b).contains(&id) {
+                return false;
+            }
+            let usage = match id {
+                0x4a => 0x2d,
+                0x4b => 0x2e,
+                _ => 0x1e + (id - 0x40),
+            };
+            if originals.get(&id) != Some(&keyboard(0, usage)) {
+                return false;
+            }
+            let Some(key) = KeyCode::ALL.iter().copied()
+                .find(|k| matches!(k.hid(), HidUsage::Key(u) if u == usage))
+            else { return false };
+            let Some(trigger) = TRIGGERS.into_iter()
+                .find(|k| matches!(k.hid(), HidUsage::Key(u) if record == keyboard(0, u)))
+            else { return false };
+            if self.assignments.contains_key(&trigger) {
+                return false;
+            }
+            stock.push((id, trigger, key));
+        }
+        // Nothing in the new plan changes until every slot has matched.
+        for (id, trigger, key) in stock {
+            self.records.insert(id, live[&id]);
+            self.sources.insert(trigger, id);
+            self.assignments.insert(trigger, Action::Key(KeyChord::single(key)));
+        }
+        true
+    }
+
     fn route_button(&mut self, id: u8, action: Action) -> Option<KeyCode> {
         let key = *TRIGGERS.get(self.assignments.len())?;
         let HidUsage::Key(usage) = key.hid() else { unreachable!() };

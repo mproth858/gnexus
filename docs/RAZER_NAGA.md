@@ -524,6 +524,24 @@ out reading a button (`02/8c`) and automatically recovered at 6400 DPI eight
 seconds after the failed retry. The original pre-restart log was unavailable,
 so the cause of the initial USB interruption remains open.
 
+In the 1.5.3-2 Windows preview, compatible switches reuse the verified
+buttons on the same connection. The original number row on the 12-button
+plate can be played through the same temporary triggers as the Ctrl shortcuts.
+The simulated wired mouse completed 40 alternating switches at 6400 and
+8000 DPI after initial setup. Each switch issued three sensor reports, zero
+button reports and zero mode changes. A simulated stage-write timeout kept
+the new plain 2 assignment active during retry. A nonstandard original still
+required hardware restoration. Startup and reconnect still need USB access
+to establish the verified table.
+
+HAL's wired test on 2026-12-19 confirmed the first WoW activation at
+6400 DPI and reuse of the verified buttons in both directions between
+WoW and Default (8000 DPI). The user confirmed the bindings and Num Lock.
+Windows reported Num Lock off before the first return to Default and on
+afterward. Earlier lighting errors on both the keyboard and mouse occurred
+on a shared USB hub. The profile test does not establish the cause of those
+errors.
+
 On 2026-12-08, HAL reported a wired button-control timeout in 1.5.0. Its log
 showed a second runtime trying to bind the lighting command port while the
 installed instance owned it. USB reads of a button assignment (`02/8c`) and

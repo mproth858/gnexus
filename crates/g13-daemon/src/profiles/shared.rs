@@ -37,9 +37,14 @@ pub struct Target {
     pub apps: Vec<String>,
     pub links: Links,
     pub manual: bool,
+    pub is_default: bool,
     pub generation: u64,
 }
 impl Target {
+    pub fn returning_to_default(&self, previous: &Self) -> bool {
+        self.is_default && self.id != previous.id && self.generation == previous.generation
+    }
+
     // Mouse and EQ profiles may have duplicate or empty names. A matching slot
     // disambiguates them, while the saved name survives a reorder.
     pub fn linked_index<'a>(
@@ -80,6 +85,7 @@ impl From<&Profile> for Target {
             apps: p.apps.clone(),
             links: p.links.clone(),
             manual: false,
+            is_default: false,
             generation: 0,
         }
     }
@@ -197,6 +203,7 @@ impl Route {
                 .map(|p| {
                     Arc::new(Target {
                         manual: !c.automatic,
+                        is_default: p.id == c.default_profile,
                         generation,
                         ..Target::from(p)
                     })
@@ -226,6 +233,7 @@ impl Route {
         self.exe = exe.map(str::to_owned);
     }
 }
+
 #[derive(Serialize)]
 pub struct Snapshot {
     pub controls: Controls,
@@ -356,5 +364,39 @@ impl Shared {
         self.write(&next)?;
         *lib = next;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod route_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_real_return_to_the_configured_default_restores_num_lock() {
+        let controls = Controls {
+            default_profile: "desktop".into(),
+            profiles: vec![
+                Profile { apps: vec!["game.exe".into()], ..Default::default() },
+                Profile { id: "desktop".into(), ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        let mut route = Route::new(&controls, None, 0);
+        let desktop = route.profiles[route.active].clone();
+        assert!(!desktop.returning_to_default(&desktop));
+        route.focus(Some("GAME.EXE"));
+        let game = route.profiles[route.active].clone();
+        assert!(!game.returning_to_default(&desktop));
+        route.focus(None);
+        assert!(route.profiles[route.active].returning_to_default(&game));
+        let mut manual = Controls { automatic: false, ..controls };
+        let selected = Route::new(&manual, None, 0);
+        assert!(!selected.profiles[selected.active].is_default);
+        manual.selected_profile = "desktop".into();
+        let back = Route::new(&manual, None, 0);
+        assert!(back.profiles[back.active].returning_to_default(&game));
+        assert!(!back.profiles[back.active].returning_to_default(&desktop));
+        let restored = Route::new(&manual, None, 1);
+        assert!(!restored.profiles[restored.active].returning_to_default(&game));
     }
 }

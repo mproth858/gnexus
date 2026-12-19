@@ -156,6 +156,7 @@ impl Session {
     }
     fn check_plate(&mut self, controls: &config::Controls) {
         if !controls.enabled || controls.plate != 0 || self.retry_controls.at.is_some()
+            || self.controls.sensor_pending()
             || (self.controls.plate != 0 && Instant::now() < self.next_plate_check)
         {
             return;
@@ -206,16 +207,19 @@ impl Session {
             config.plate
         };
         if config.enabled && !blocked && self.keys.as_ref().is_none_or(|k| !k.alive())
-            && config::plan(&config.profiles[profile_index], plate)
-                .is_ok_and(|plan| !plan.assignments.is_empty())
+            && (self.controls.needs_keys() || config::plan(&config.profiles[profile_index], plate)
+                .is_ok_and(|plan| !plan.assignments.is_empty()))
         {
             let journal = &mut self.journal;
-            let _ = self.controls.release(&mut |p| {
+            let restored = self.controls.release(&mut |p| {
                 journal.transact(&mut |r| protocol::exchange_delay(dev, r, pause), p)
             });
-            self.controls.error = Some(
-                "Cannot listen to the Naga buttons; reconnect the mouse and save controls".into(),
-            );
+            // A stock profile can run natively again once the temporary
+            // triggers have been restored. Forget its previous routing plan.
+            self.controls.reconnect();
+            self.controls.error = Some(restored.err().unwrap_or_else(||
+                "Cannot listen to the Naga buttons; reconnect the mouse and save controls".into()
+            ));
             self.applied = leds::Applied::default();
             return false;
         }
@@ -530,6 +534,7 @@ pub fn spawn(
                 health = Instant::now();
             }
             let active=shared.target();
+            let switching = active.id != target.id && active.generation == target.generation;
             if active.id!=target.id || active.generation!=target.generation {
                 target=active;
                 shared.devices(&target.id).naga.apply(&mut settings);
@@ -541,7 +546,12 @@ pub fn spawn(
                 status.controls_revision=snapshot.revision;
                 status.controls_pending=settings.controls.enabled && session.is_some() && !status.synapse_running;
                 status.controls_active=false; status.active_profile=None; status.dpi=None; status.controls_error=None;
-                if let Some(s)=&mut session {s.controls.retry();s.recovery_error=None;s.retry_controls=UsbRetry::default();}
+                if let Some(s)=&mut session {
+                    // Manual selection also increments the catalog revision.
+                    // A same-profile save or backup restore forces a fresh check.
+                    if !switching { s.controls.retry(); }
+                    s.recovery_error=None;s.retry_controls=UsbRetry::default();
+                }
                 status.settings=settings.clone();
                 publish(status.clone());
             }
@@ -584,6 +594,8 @@ pub fn spawn(
                 status.side_plate=s.controls.plate;
                 status.controls_error=if s.retry_controls.at.is_some() {
                     Some("The Naga control connection timed out. G Nexus will retry automatically.".into())
+                } else if s.controls.sensor_pending() {
+                    Some("Naga buttons are active. G Nexus will retry the sensitivity change.".into())
                 } else {s.controls.error.clone()};
                 status.last_input=s.controls.last_input.clone();
             } else {status.controls_pending=false;status.controls_active=false;status.active_profile=None;status.dpi=None;}

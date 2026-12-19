@@ -1555,7 +1555,32 @@ The library rejects a stale catalog revision or a device save for a different
 active game. Each HID worker applies the current selection on reconnect.
 Configuration backups include the library and can import the older device files.
 
+### Num Lock on returning to Default
+
+Each shared target identifies whether it is the configured default, independent
+of the manual selection. On Windows, moving from another profile to that target
+schedules one Num Lock check after 180 ms. A new target cancels the check.
+Startup, saving the current profile, backup restoration and dry runs skip it.
+The engine waits up to two seconds for Num Lock and modifiers to be released.
+A short-lived worker reads the toggle bit with `GetKeyState` on a fresh message
+queue, checks the target again and sends a tagged press and release only if
+Num Lock is off. This leaves in-game Autorun and manual toggling alone.
+
 ## Naga button routing during USB timeouts
+
+After successful button readback, the controller remembers the confirmed
+overrides for that connection and plate. Compatible switches reconfigure the
+Windows player before any USB work. On the 12-button plate a profile omitting
+a previously routed thumb key can reuse its F13–F24 trigger only when the
+captured original exactly matches that slot's stock number-row key. The
+originals remain in the recovery journal through these switches. A plate
+change, incompatible assignment, explicit same-profile save or reconnect
+requires a full transaction. Disabling controls and quitting restore originals.
+
+With matching tables and no polling override, switching sends just the stage
+table, desired DPI and DPI readback. A timeout here leaves the new button
+actions active and retries sensitivity separately. DPI actions and stale
+notifications wait for confirmation. A new target replaces the pending retry.
 
 The Windows Raw Input listener sends the Naga's reserved button events directly
 to its action router. A blocked USB feature report therefore leaves keyboard

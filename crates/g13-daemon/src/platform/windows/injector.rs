@@ -17,7 +17,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
     MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
     MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN,
-    MOUSEEVENTF_XUP, MOUSEINPUT, SendInput, VK_NUMLOCK,
+    MOUSEEVENTF_XUP, MOUSEINPUT, GetAsyncKeyState, GetKeyState, SendInput,
+    VK_CONTROL, VK_LWIN, VK_MENU, VK_NUMLOCK, VK_RWIN, VK_SHIFT,
 };
 
 use super::gamepad::VigemPad;
@@ -108,6 +109,55 @@ fn send(inputs: &[INPUT]) -> PlatformResult {
     }
 }
 
+pub(crate) fn num_lock_keys_free() -> bool {
+    [VK_NUMLOCK, VK_MENU, VK_CONTROL, VK_SHIFT, VK_LWIN, VK_RWIN]
+        .into_iter()
+        // SAFETY: query only the high (currently held) bit of valid virtual keys.
+        .all(|vk| unsafe { GetAsyncKeyState(i32::from(vk)) >= 0 })
+}
+
+fn needs_num_lock(state: i16) -> bool {
+    state >= 0 && state & 1 == 0
+}
+
+pub(crate) fn ensure_num_lock(still_default: impl FnOnce() -> bool + Send + 'static) {
+    // GetKeyState is relative to a thread's input queue. Use a fresh queue
+    // for this one check, independent of the engine's previous focus changes.
+    let worker = std::thread::Builder::new().name("num-lock".into()).spawn(move || {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetForegroundWindow, MSG, PM_NOREMOVE, PeekMessageW,
+        };
+        // SAFETY: PeekMessage creates the thread queue with a valid output
+        // buffer. No messages are removed or dispatched by us.
+        let state = unsafe {
+            let mut msg: MSG = std::mem::zeroed();
+            PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
+            if GetForegroundWindow().is_null() {
+                return;
+            }
+            GetKeyState(i32::from(VK_NUMLOCK))
+        };
+        if !needs_num_lock(state) || !num_lock_keys_free() || !still_default() {
+            return;
+        }
+        let tap = [keyboard_input(KeyCode::NumLock, true), keyboard_input(KeyCode::NumLock, false)];
+        // SAFETY: tap contains two initialized INPUTs. Send the pair together
+        // and release separately only if Windows accepted just the down edge.
+        match unsafe { SendInput(2, tap.as_ptr(), size_of::<INPUT>() as i32) } {
+            2 => log::info!("Enabled Num Lock on return to the default profile"),
+            1 => {
+                if let Err(e) = send(&tap[1..]) {
+                    log::warn!("Could not release Num Lock: {e}");
+                }
+            }
+            _ => log::warn!("Windows rejected the Num Lock change"),
+        }
+    });
+    if let Err(e) = worker {
+        log::warn!("Could not check Num Lock: {e}");
+    }
+}
+
 impl InputInjector for SendInputInjector {
     fn key(&self, key: KeyCode, down: bool) -> PlatformResult {
         send(&[keyboard_input(key, down)])
@@ -159,6 +209,14 @@ impl InputInjector for SendInputInjector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_off_and_released_num_lock_needs_a_tap() {
+        assert!(needs_num_lock(0));
+        assert!(!needs_num_lock(1));
+        assert!(!needs_num_lock(i16::MIN));
+        assert!(!needs_num_lock(i16::MIN | 1));
+    }
 
     #[test]
     fn num_lock_has_an_explicit_identity_on_press_and_release() {

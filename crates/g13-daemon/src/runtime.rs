@@ -204,6 +204,8 @@ impl Runtime {
         .map(|h|(pedal_tx,h)).map_err(|e|log::error!("Could not start FS22 worker: {e}")).ok();
         let app_profiles=shared.clone();
         let mut last_target=shared.target();
+        #[cfg(windows)]
+        let mut num_lock_due = None;
         let engine_shutdown = shutdown.clone();
         let engine_thread = thread::Builder::new()
             .name("g13-engine".into())
@@ -221,8 +223,30 @@ impl Runtime {
                     profiles.tick(e);
                     let target=shared.target();
                     if !Arc::ptr_eq(&last_target,&target) {
+                        #[cfg(windows)]
+                        {
+                            // Let Alt+Tab settle and cancel a transient return
+                            // before sending anything to the next application.
+                            num_lock_due = (!opts.dry_run && target.returning_to_default(&last_target))
+                                .then(std::time::Instant::now);
+                        }
                         last_target=target;
                         e.emit(UiEvent::AppProfilesChanged);
+                    }
+                    #[cfg(windows)]
+                    if let Some(since) = num_lock_due
+                        && since.elapsed() >= std::time::Duration::from_millis(180)
+                    {
+                        let keys_free = platform::windows::injector::num_lock_keys_free();
+                        if keys_free || since.elapsed() > std::time::Duration::from_secs(2) {
+                            num_lock_due = None;
+                        }
+                        if keys_free {
+                            let (catalog, expected, stop) = (shared.clone(), last_target.clone(), engine_shutdown.clone());
+                            platform::windows::injector::ensure_num_lock(move || {
+                                !stop.load(Ordering::Relaxed) && Arc::ptr_eq(&catalog.target(), &expected)
+                            });
+                        }
                     }
                     // G13 Studio's own window (and its overlay) does not change the mouse's profile
                     if let Ok(mut f) = engine_focus.lock()

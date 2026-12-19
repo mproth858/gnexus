@@ -15,6 +15,7 @@ use std::{
         Arc,
         mpsc::{self, Receiver, Sender},
     },
+    time::Instant,
 };
 
 type Io<'a> = dyn FnMut(Report) -> Result<Report, String> + 'a;
@@ -134,6 +135,9 @@ impl Snapshot {
 
 pub(super) struct Controller<R: Routing = Service> {
     snapshot: Snapshot,
+    // Only valid for the current connection and plate, after full readback.
+    verified: Option<(u8, BTreeMap<u8, Record>)>,
+    sensor_retry: super::UsbRetry,
     remap: R,
     tx: Sender<Observed>,
     rx: Receiver<Observed>,
@@ -168,6 +172,8 @@ impl<R: Routing> Controller<R> {
         let (tx, rx) = mpsc::channel();
         Self {
             snapshot: Snapshot::default(),
+            verified: None,
+            sensor_retry: Default::default(),
             remap,
             tx,
             rx,
@@ -191,6 +197,12 @@ impl<R: Routing> Controller<R> {
     pub fn active(&self) -> bool {
         self.profile.is_some() && !self.suspended
     }
+    pub fn needs_keys(&self) -> bool {
+        self.host_actions
+    }
+    pub fn sensor_pending(&self) -> bool {
+        self.sensor_retry.at.is_some()
+    }
     pub fn name(&self) -> Option<String> {
         self.profile.as_ref().map(|p| p.name.clone())
     }
@@ -200,6 +212,7 @@ impl<R: Routing> Controller<R> {
     // Keep the hardware originals for the next responsive session. Release
     // software outputs now, including macro keys held when the link was lost.
     pub fn pause_offline(&mut self) -> Result<(), String> {
+        self.invalidate_buttons();
         if self.snapshot.dpi.is_some() || self.profile.is_some() {
             self.quiet()?;
         }
@@ -230,6 +243,7 @@ impl<R: Routing> Controller<R> {
         }
     }
     pub fn release(&mut self, io: &mut Io<'_>) -> Result<(), String> {
+        self.invalidate_buttons();
         if self.snapshot.dpi.is_none() && self.profile.is_none() {
             return Ok(());
         }
@@ -247,9 +261,25 @@ impl<R: Routing> Controller<R> {
         }
         result
     }
+    fn invalidate_buttons(&mut self) {
+        self.verified = None;
+        self.sensor_retry = Default::default();
+    }
     fn apply(&mut self, io: &mut Io<'_>, profile: &Profile, plate: u8) -> Result<(), String> {
         self.last_input = None;
-        let plan = config::plan(profile, plate)?;
+        let mut plan = config::plan(profile, plate)?;
+        if let Some((old_plate, live)) = &self.verified
+            && *old_plate == plate
+            && (profile.polling.is_none() || self.snapshot.polling.is_some())
+            && plan.reuse_buttons(plate, live, &self.snapshot.buttons)
+        {
+            // Configuring the player releases the old chord before activating
+            // the new one. Do this before any potentially blocking USB call.
+            self.route(plan, profile, plate)?;
+            self.sensor_retry = Default::default();
+            return self.switch_sensor(io, profile);
+        }
+        self.invalidate_buttons();
         // Capturing the first snapshot can now leave stale driver mode. Mark
         // possible lighting changes even if that preparation later fails.
         self.generation += 1;
@@ -287,6 +317,16 @@ impl<R: Routing> Controller<R> {
                 return Err(format!("Button {id:#x} did not confirm its assignment"));
             }
         }
+        self.apply_sensor(io, profile)?;
+        self.verified = Some((plate, std::mem::take(&mut plan.records)));
+        self.route(plan, profile, plate)?;
+        log::info!(
+            "Naga controls applied: {} at {} DPI, side plate {}",
+            profile.name, self.base_dpi, plate
+        );
+        Ok(())
+    }
+    fn apply_sensor(&mut self, io: &mut Io<'_>, profile: &Profile) -> Result<(), String> {
         io(p::set_stages(&profile.dpi, profile.default_stage)?)?;
         let dpi = profile.dpi[profile.default_stage];
         io(p::set_dpi(dpi, dpi))?;
@@ -296,22 +336,38 @@ impl<R: Routing> Controller<R> {
         if let Some(rate) = profile.polling.or(self.snapshot.polling) {
             io(p::set_polling(rate)?)?;
         }
+        self.stage = profile.default_stage;
+        self.dpi = Some(dpi);
+        self.base_dpi = dpi;
+        Ok(())
+    }
+    fn switch_sensor(&mut self, io: &mut Io<'_>, profile: &Profile) -> Result<(), String> {
+        match self.apply_sensor(io, profile) {
+            Err(e) if p::usb_timeout(&e) => {
+                // The button table is still confirmed. Retrying the sensor
+                // must not clear the router or replay persistent commands.
+                self.sensor_retry.failed(Instant::now());
+                self.dpi = None;
+                log::warn!("Naga sensor update delayed for {}: {e}", profile.name);
+            }
+            Err(e) => return Err(e),
+            Ok(()) => {
+                self.sensor_retry = Default::default();
+                log::info!("Naga profile switched: {} at {} DPI, buttons reused",
+                    profile.name, self.base_dpi);
+            }
+        }
+        Ok(())
+    }
+    fn route(&mut self, plan: config::Plan, profile: &Profile, plate: u8) -> Result<(), String> {
         self.host_actions = !plan.assignments.is_empty();
         self.remap
             .configure_observed(plan.assignments, Some(self.tx.clone()))?;
+        self.held.clear();
         while self.rx.try_recv().is_ok() {}
         self.specials = plan.specials;
         self.profile = Some(profile.clone());
         self.plate = plate;
-        self.stage = profile.default_stage;
-        self.dpi = Some(dpi);
-        self.base_dpi = dpi;
-        log::info!(
-            "Naga controls applied: {} at {} DPI, side plate {}",
-            profile.name,
-            dpi,
-            plate
-        );
         Ok(())
     }
     #[cfg(test)]
@@ -360,14 +416,23 @@ impl<R: Routing> Controller<R> {
                 Some("Select the Naga side plate: automatic detection is unavailable".into());
             return false;
         }
-        if self
+        let changed_profile = self
             .attempted
             .as_ref()
-            .is_none_or(|(last, old_plate)| last != p || *old_plate != plate)
-        {
+            .is_none_or(|(last, old_plate)| last != p || *old_plate != plate);
+        let retry_sensor = self.sensor_pending() && !self.sensor_retry.waiting(Instant::now());
+        // An emergency shortcut may have stopped the player between ticks.
+        // Never re-arm it just because the foreground changed at the same time.
+        let paused = self.host_actions && !self.remap.is_active();
+        if !paused && (changed_profile || retry_sensor) {
             self.attempted = Some((p.clone(), plate));
             self.suspended = false;
-            match self.apply(io, p, plate) {
+            let result = if changed_profile {
+                self.apply(io, p, plate)
+            } else {
+                self.switch_sensor(io, p)
+            };
+            match result {
                 Ok(()) => self.error = None,
                 Err(e) => {
                     // Capture failures on a later profile must also stop the previous
@@ -387,7 +452,7 @@ impl<R: Routing> Controller<R> {
         if self.suspended {
             return false;
         }
-        if self.host_actions && !self.remap.is_active() {
+        if paused || (self.host_actions && !self.remap.is_active()) {
             let _ = self.release(io);
             self.suspended = true;
             self.emergency_paused = true;
@@ -413,6 +478,9 @@ impl<R: Routing> Controller<R> {
                 }
                 Observed::Reset => {
                     self.held.clear();
+                    if self.sensor_pending() {
+                        continue;
+                    }
                     let dpi = self.base_dpi;
                     if self.dpi != Some(dpi) {
                         if let Err(e) = io(p::set_dpi(dpi, dpi)) {
@@ -463,6 +531,9 @@ impl<R: Routing> Controller<R> {
                 controls.automatic = false;
                 changed = true;
                 break;
+            }
+            if self.sensor_pending() {
+                continue;
             }
             let previous = self.stage;
             // A stock DPI button may have changed sensitivity since the last
@@ -541,6 +612,7 @@ impl<R: Routing> Controller<R> {
     }
     pub fn refresh_dpi(&mut self, io: &mut Io<'_>) {
         if !self.active()
+            || self.sensor_pending()
             || self.dpi_announced
             || self
                 .held
@@ -560,7 +632,7 @@ impl<R: Routing> Controller<R> {
         }
     }
     pub fn observe_dpi(&mut self, [dpi, _]: [u16; 2]) {
-        if !self.active() {
+        if !self.active() || self.sensor_pending() {
             return;
         }
         self.dpi_announced = true;
@@ -581,10 +653,12 @@ impl<R: Routing> Controller<R> {
         }
     }
     pub fn retry(&mut self) {
+        self.invalidate_buttons();
         self.attempted = None;
         self.emergency_paused = false;
     }
     pub fn reconnect(&mut self) {
+        self.invalidate_buttons();
         // The hook can pause while the HID worker is blocked. Carry that
         // decision across automatic retries, discarding obsolete button edges.
         if self
@@ -607,6 +681,7 @@ mod tests {
     struct FakeRouter {
         active: bool,
         configurations: usize,
+        assignments: crate::remap::Assignments,
     }
     impl Routing for FakeRouter {
         fn configure_observed(
@@ -615,6 +690,7 @@ mod tests {
             _: crate::remap::Observer,
         ) -> Result<(), String> {
             self.active = !a.is_empty();
+            self.assignments = a;
             self.configurations += 1;
             Ok(())
         }
@@ -712,6 +788,133 @@ mod tests {
             crate::profiles::format::ActionDto::Chord(s.into()),
         ))
     }
+    #[cfg(windows)]
+    fn number_row_profiles() -> (Controls, Mouse) {
+        let mut mouse = Mouse::default();
+        mouse.buttons.insert(3, [1, 1, 3, 0, 0, 0, 0]);
+        mouse.buttons.insert(0x35, [14, 3, 105, 0, 20, 0, 0]);
+        let desktop = Profile {
+            buttons: [(3, key("Tab")), (0x35, key("NumLock"))].into(),
+            dpi: vec![3200, 6400, 7000, 8000],
+            default_stage: 3,
+            ..Default::default()
+        };
+        let mut game = Profile {
+            id: "game".into(),
+            name: "Game".into(),
+            apps: vec!["game.exe".into()],
+            dpi: vec![3200, 6400, 8000],
+            default_stage: 1,
+            ..desktop.clone()
+        };
+        let keys = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "Minus", "Equal"];
+        for (i, name) in keys.iter().enumerate() {
+            let id = 0x40 + i as u8;
+            let crate::keycode::HidUsage::Key(usage) = KeyCode::parse(name).unwrap().hid()
+                else { unreachable!() };
+            mouse.buttons.insert(id, config::keyboard(0, usage));
+            game.buttons.insert(id, key(&format!("LeftCtrl+{name}")));
+        }
+        (Controls { enabled: true, profiles: vec![desktop, game], ..Default::default() }, mouse)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn repeated_number_row_switches_only_send_three_sensor_reports_and_restore_on_exit() {
+        let (mut settings, mut mouse) = number_row_profiles();
+        let original = mouse.buttons.clone();
+        let mut c = Controller::with_router(FakeRouter::default());
+        for exe in [None, Some("game.exe")] {
+            c.tick(&mut |r| mouse.call(r), &mut settings, exe, false);
+        }
+        let live = mouse.buttons.clone();
+        let generation = c.generation;
+        for n in 0..40 {
+            let game = n % 2 == 1;
+            let mut packets = Vec::new();
+            c.tick(&mut |r| {
+                packets.push((r[7], r[8]));
+                mouse.call(r)
+            }, &mut settings, game.then_some("game.exe"), false);
+            assert_eq!(packets, [(4, 6), (4, 5), (4, 0x85)]);
+            assert_eq!(mouse.buttons, live);
+            assert_eq!(generation, c.generation);
+            assert_eq!(mouse.dpi, [if game {6400} else {8000}; 2]);
+            assert_eq!(mouse.table[11], if game {3} else {4});
+            assert!(c.active() && c.needs_keys());
+            assert_eq!(c.remap.assignments.len(), 12);
+            assert_eq!(c.remap.assignments[&KeyCode::F14],
+                Action::key(if game {"LeftCtrl+2"} else {"2"}));
+            assert_eq!(c.remap.assignments[&KeyCode::F24],
+                Action::key(if game {"LeftCtrl+Equal"} else {"Equal"}));
+        }
+        c.tick(&mut |r| mouse.call(r), &mut settings, None, false);
+        settings.enabled = false;
+        c.tick(&mut |r| mouse.call(r), &mut settings, None, false);
+        assert_eq!(mouse.buttons, original);
+        assert_eq!(mouse.dpi, [800, 900]);
+        assert!(!c.remap.active && c.verified.is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn timed_out_sensor_switch_keeps_new_keys_and_retries_only_the_sensor() {
+        let (mut settings, mut mouse) = number_row_profiles();
+        let mut c = Controller::with_router(FakeRouter::default());
+        c.tick(&mut |r| mouse.call(r), &mut settings, Some("game.exe"), false);
+        c.tick(&mut |r| {
+            assert_eq!(r[7..9], [4, 6]);
+            Err("Naga USB timeout 04/06 send".into())
+        }, &mut settings, None, false);
+        assert!(c.active() && c.sensor_pending() && !c.waiting_for_usb());
+        assert_eq!(c.remap.assignments[&KeyCode::F14], Action::key("2"));
+        let configs = c.remap.configurations;
+        c.tick(&mut |_| panic!("must back off"), &mut settings, None, false);
+        c.observe_dpi([6400; 2]);
+        assert_eq!(c.dpi, None);
+        c.sensor_retry.at = Some(Instant::now());
+        c.tick(&mut |r| {
+            assert_eq!(r[7], 4);
+            mouse.call(r)
+        }, &mut settings, None, false);
+        assert_eq!(c.dpi, Some(8000));
+        assert!(!c.sensor_pending());
+        assert_eq!(configs, c.remap.configurations);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn focus_change_does_not_rearm_an_emergency_stopped_router() {
+        let (mut settings, mut mouse) = number_row_profiles();
+        let mut c = Controller::with_router(FakeRouter::default());
+        c.tick(&mut |r| mouse.call(r), &mut settings, Some("game.exe"), false);
+        c.remap.active = false;
+        c.tick(&mut |r| mouse.call(r), &mut settings, None, false);
+        assert!(c.emergency_paused && !c.active() && !c.remap.active);
+        assert!(c.verified.is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn nonstock_original_and_new_connection_force_hardware_verification() {
+        let (mut settings, mut mouse) = number_row_profiles();
+        mouse.buttons.insert(0x4b, config::keyboard(1, 0x2e));
+        let original = mouse.buttons.clone();
+        let mut c = Controller::with_router(FakeRouter::default());
+        c.tick(&mut |r| mouse.call(r), &mut settings, Some("game.exe"), false);
+        c.tick(&mut |r| mouse.call(r), &mut settings, None, false);
+        for id in 0x40..=0x4b {
+            assert_eq!(mouse.buttons[&id], original[&id]);
+        }
+        assert!(!c.needs_keys());
+        for explicit_save in [true, false] {
+            if explicit_save { c.retry(); } else { c.reconnect(); }
+            let modes = mouse.mode_writes;
+            c.tick(&mut |r| mouse.call(r), &mut settings, None, false);
+            assert!(mouse.mode_writes > modes);
+        }
+    }
+
     #[test]
     fn invalid_original_selection_does_not_block_profile_or_original_dpi_restoration() {
         let mut mouse = Mouse {
