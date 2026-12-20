@@ -25,7 +25,7 @@ minimize-to-tray preference restored, and bridge streams resumed. Its pending
 update applied on restart (2.5.84 to 2.5.86). G Nexus was left in Automatic mode
 with the normal ten-minute timeout.
 
-## G915 idle recovery in the Windows 1.5.4-1 preview
+## G915 idle recovery in G Nexus 1.5.4 for Windows
 
 If the wired keyboard is present but its lighting and macro channel has
 stopped responding, the G915 page shows “Retrying controls” until the
