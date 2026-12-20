@@ -5,6 +5,7 @@ pub mod elevate;
 pub mod foreground;
 pub mod gamepad;
 pub(super) mod hid_reports;
+pub(super) mod hid_inventory;
 pub mod injector;
 pub mod media;
 pub(crate) mod naga_input;

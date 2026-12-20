@@ -23,6 +23,11 @@ pub mod mock;
 #[cfg(windows)]
 pub mod windows;
 
+#[cfg(windows)]
+pub(crate) use windows::hid_inventory::Inventory as HidInventory;
+#[cfg(not(windows))]
+pub(crate) use hidapi::HidApi as HidInventory;
+
 #[cfg(target_os = "linux")]
 pub mod linux;
 

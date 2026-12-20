@@ -12,6 +12,16 @@ const { chromium } = require('playwright');
     await page.locator('#dev-tabs [data-dev="keyboard"]').click();
     await page.locator('#kb-keys [data-key="G5"]').waitFor();
     assert.match(await page.locator('#kb-state').innerText(), /LIGHTSPEED/);
+    await page.evaluate(()=> {
+      window.connectedKeyboard=structuredClone(Keyboard.status);
+      Keyboard.update({...Keyboard.status,transport:'USB',reconnecting:true,error:true});
+    });
+    assert.equal(await page.locator('#dev-tabs [data-dev="keyboard"]').isVisible(),true);
+    assert.match(await page.locator('#kb-state').innerText(),/Retrying controls/);
+    assert.equal(await page.locator('#kb-controls').evaluate(el=>el.disabled),true);
+    assert.equal(await page.locator('#kb-enabled').isDisabled(),true);
+    await page.evaluate(()=>Keyboard.update(window.connectedKeyboard));
+    assert.equal(await page.locator('#kb-enabled').isDisabled(),false);
     assert.equal(await page.locator('#kb-save').isDisabled(), true);
     await page.locator('#kb-enabled').check();
     await page.locator('#kb-lighting').check();

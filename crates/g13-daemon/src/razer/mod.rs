@@ -477,7 +477,7 @@ pub fn spawn(
         let mut settings=Settings {controls:snapshot.controls,..Default::default()};
         shared.devices(&target.id).naga.apply(&mut settings);
         let mut status=Status {controls_revision:snapshot.revision,settings:settings.clone(),app_profile:target.id.clone(),..Default::default()};
-        let mut hid=HidApi::new().ok();
+        let mut hid=crate::platform::HidInventory::new().ok();
         let mut system = sysinfo::System::new();
         let mut session: Option<Session> = None;
         let mut pending_controls=None;
@@ -489,7 +489,7 @@ pub fn spawn(
         while !shutdown.load(Ordering::Relaxed) {
             if health.elapsed() >= Duration::from_secs(2) {
                 status.synapse_running = synapse_running(&mut system);
-                if hid.is_none(){hid=HidApi::new().ok();}
+                if hid.is_none(){hid=crate::platform::HidInventory::new().ok();}
                 if let Some(api)=&mut hid {
                 let scanned = api.refresh_devices().is_ok();
                 let wired_now = api.device_list().any(|i| i.vendor_id()==0x1532 && i.product_id()==protocol::WIRED);

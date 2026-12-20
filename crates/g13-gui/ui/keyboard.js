@@ -262,7 +262,7 @@ const Keyboard = {
   update(status) {
     this.status = status;
     if (!status) return;
-    if (this.saving && (status.revision > this.savingRevision || !status.connected)) {
+    if (this.saving && (status.revision > this.savingRevision || !status.connected || status.reconnecting)) {
       this.saving = false;
       if (!status.error) this.dirty = false;
       toast(status.message || "G915 disconnected before settings were applied", status.error || !status.connected);
@@ -283,10 +283,11 @@ const Keyboard = {
   },
 
   renderButtons() {
-    $("#kb-controls").disabled = !this.status?.connected || this.saving;
+    const ready = this.status?.connected && !this.status.reconnecting;
+    $("#kb-controls").disabled = !ready || this.saving;
     const recording = this.editor.recording || this.editor.recordBusy;
     const resume = this.draft?.regular_enabled && !this.status?.regular_active && Object.keys(this.draft?.regular_keys || {}).length > 0;
-    $("#kb-save").disabled = recording || this.draftScope!==this.status?.app_profile || (!this.dirty && !resume) || this.saving || !this.status?.connected;
+    $("#kb-save").disabled = recording || this.draftScope!==this.status?.app_profile || (!this.dirty && !resume) || this.saving || !ready;
     $("#kb-reset").disabled = recording || !this.dirty || this.saving;
     $("#kb-feedback").textContent = this.saving ? "Applying…" : this.dirty && this.draftScope!==this.status?.app_profile ? "Return to the app profile you were editing, or discard these edits." : this.dirty ? "Unsaved changes" : this.status?.message || "";
   },
@@ -295,10 +296,10 @@ const Keyboard = {
     const s = this.status;
     $$('.dev-tabs [data-dev="keyboard"]').forEach((tab) => tab.classList.toggle("off", !s?.connected));
     refreshDeviceVisibility();
-    $("#kb-state").textContent = s?.connected
+    $("#kb-state").textContent = s?.reconnecting ? "USB connected · Retrying controls…" : s?.connected
       ? `${s.transport} · ${s.voltage_mv != null ? (s.voltage_mv / 1000).toFixed(2) + " V · " : ""}Active profile: ${s.bank}`
       : "G915 not detected. Wake the keyboard and connect USB, LIGHTSPEED, or Bluetooth.";
-    $("#kb-controls").disabled = !s?.connected || this.saving;
+    $("#kb-controls").disabled = !s?.connected || s.reconnecting || this.saving;
     if (!this.draft) return;
     // A saved option can always be turned off after switching transports.
     $("#kb-enabled").disabled = !s?.gkeys_supported && !this.draft.enabled;

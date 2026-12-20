@@ -198,7 +198,7 @@ pub fn spawn(
     stop: Arc<AtomicBool>,
 ) -> std::io::Result<JoinHandle<()>> {
     thread::Builder::new().name("fs22".into()).spawn(move || {
-        let mut api = HidApi::new().ok();
+        let mut api = crate::platform::HidInventory::new().ok();
         let mut journal = Journal::open(config.as_deref());
         let mut session: Option<Session> = None;
         let mut target = shared.target();
@@ -214,7 +214,7 @@ pub fn spawn(
             if Instant::now() >= discovery {
                 discovery = Instant::now() + Duration::from_secs(2);
                 if api.is_none() {
-                    api = HidApi::new().ok();
+                    api = crate::platform::HidInventory::new().ok();
                 }
                 if let Some(api) = &mut api {
                     let scan = api

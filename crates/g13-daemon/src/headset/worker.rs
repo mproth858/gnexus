@@ -9,7 +9,6 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use hidapi::HidApi;
 use serde::Serialize;
 
 use super::{Equalizer, Headset, battery_percent, find_headsets, product_name};
@@ -131,7 +130,7 @@ impl HeadsetWorker {
 
     fn run(&mut self) {
         let mut api = loop {
-            match HidApi::new() {
+            match crate::platform::HidInventory::new() {
                 Ok(a) => break a,
                 Err(e) => {
                     log::error!("headset: hidapi init failed: {e}");

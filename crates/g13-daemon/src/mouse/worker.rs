@@ -25,7 +25,6 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use hidapi::HidApi;
 use logi_hidpp::features::{self as f, Battery, DpiChoice, OnboardInfo};
 use logi_hidpp::features::{per_led, rgb};
 use logi_hidpp::onboard::{Directory, Profile};
@@ -194,7 +193,7 @@ impl MouseWorker {
 
     fn run(&mut self) {
         let mut api = loop {
-            match HidApi::new() {
+            match crate::platform::HidInventory::new() {
                 Ok(a) => break a,
                 Err(e) => {
                     log::error!("mouse: hidapi init failed: {e}");

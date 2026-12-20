@@ -1566,6 +1566,30 @@ A short-lived worker reads the toggle bit with `GetKeyState` on a fresh message
 queue, checks the target again and sends a tagged press and release only if
 Num Lock is off. This leaves in-game Autorun and manual toggling alone.
 
+## Windows HID discovery and G915 lighting recovery
+
+Windows workers share one immutable hidapi device list. Each worker still
+owns its own open handles. Configuration Manager supplies the current HID
+interface paths without reading USB product strings. A changed list triggers
+a new scan. Other workers can use their last snapshot while it runs. A failed
+interface query falls back to scanning every five seconds. Linux retains its
+existing hidapi discovery. The mouse search skips the wired G915.
+
+The G915 worker prioritizes the direct cable and known receiver. It treats
+interrupted capability queries as incomplete discovery and retries on a
+fresh handle. A physically present wired G915 stays visible with editing
+disabled during control recovery. The receiver by itself cannot establish
+that its keyboard is connected. Link health tolerates two missed pings unless
+the collection can no longer be opened. A replacement handle ends any held
+G-key output after queued events and retains the mappings and M bank.
+
+SignalRGB writes changed keys relative to the last committed frame. A full
+refresh renews software control every ten seconds. Errors invalidate the
+frame cache and use delays from 150 ms up to two seconds. The next attempt
+uses the newest colors. A return to saved lighting bypasses an outstanding
+animation retry. The worker reopens its own HID++ handle after a failed
+write or read. Transient lighting failures leave G/M mappings active.
+
 ## Naga button routing during USB timeouts
 
 After successful button readback, the controller remembers the confirmed

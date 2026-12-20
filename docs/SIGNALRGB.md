@@ -25,6 +25,20 @@ minimize-to-tray preference restored, and bridge streams resumed. Its pending
 update applied on restart (2.5.84 to 2.5.86). G Nexus was left in Automatic mode
 with the normal ten-minute timeout.
 
+## G915 idle recovery in the Windows 1.5.4-1 preview
+
+If the wired keyboard is present but its lighting and macro channel has
+stopped responding, the G915 page shows “Retrying controls” until the
+connection is usable again. The app retries automatically. After a failed
+animation frame it sends the current colors again and checks for activity
+before retrying. Returning to G Nexus takes priority over old frames.
+
+For diagnosis, check the current and previous session logs in
+`%APPDATA%\g13d\config`. Look for the G915 connection type, LED count,
+lighting source, interrupted writes and recovery. If both the G915 and
+Naga time out together on one external hub, testing one device on a direct
+USB port can help isolate the cause.
+
 ## One-time setup on HAL
 
 1. Extract the complete preview ZIP. Keep `WebView2Loader.dll` beside the app.

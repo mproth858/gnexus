@@ -180,7 +180,10 @@ pub struct Mouse {
 /// Every HID++ 2.0 device with onboard profiles (gaming mice) currently reachable.
 pub fn find_mice(api: &HidApi) -> Vec<Mouse> {
     let mut out = Vec::new();
-    for info in api.device_list().filter(|d| d.vendor_id() == LOGITECH) {
+    // Never probe the wired G915 as a gaming mouse. It also advertises
+    // onboard profiles and would otherwise receive seven probes per scan.
+    for info in api.device_list().filter(|d| d.vendor_id() == LOGITECH
+        && d.product_id() != crate::keyboard::G915_USB) {
         if info.usage_page() != 0xFF00 || info.usage() != 0x0002 {
             continue;
         }

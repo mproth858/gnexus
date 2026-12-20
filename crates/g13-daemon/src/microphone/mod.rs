@@ -205,7 +205,7 @@ pub fn probe() -> Result<serde_json::Value, String> {
 
 pub fn spawn(commands: Receiver<Command>, publish: impl Fn(Status) + Send + 'static, shutdown: Arc<AtomicBool>, shared: Arc<crate::profiles::shared::Shared>) -> std::io::Result<JoinHandle<()>> {
     thread::Builder::new().name("yeti-gx".into()).spawn(move || {
-        let Ok(mut api) = HidApi::new() else { return };
+        let Ok(mut api) = crate::platform::HidInventory::new() else { return };
         while !shutdown.load(Ordering::Relaxed) {
             let mut target=shared.target();
             let mut settings=shared.devices(&target.id).yeti;

@@ -26,7 +26,7 @@ use std::time::Duration;
 use std::sync::Mutex;
 
 use g13_core::{BacklightReport, G13_PID, G13_VID, G13InputReport, G13LcdBuffer};
-use hidapi::{HidApi, HidDevice, HidError};
+use hidapi::{HidDevice, HidError};
 
 use super::tracker::InputTracker;
 use super::{DeviceCommand, DeviceEvent};
@@ -100,7 +100,7 @@ impl HidWorker {
 
     fn run(&mut self) {
         let mut api = loop {
-            match HidApi::new() {
+            match crate::platform::HidInventory::new() {
                 Ok(api) => break api,
                 Err(e) => {
                     log::error!("hidapi init failed: {e}; retrying");

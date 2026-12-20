@@ -19,6 +19,8 @@ const GKEYS: u16 = 0x8010;
 const MKEYS: u16 = 0x8020;
 const BRIGHTNESS: u16 = 0x8040;
 const BATTERY_VOLTAGE: u16 = 0x1001;
+pub(crate) const G915_USB: u16 = 0xc33e;
+const G915_RECEIVER: u16 = 0xc541;
 const KEYS: [G13Key; 5] = [G13Key::G1, G13Key::G2, G13Key::G3, G13Key::G4, G13Key::G5];
 
 /// Ignore bits for keys this model does not have; always release before pressing.
@@ -96,6 +98,7 @@ impl KeyboardSettings {
 pub struct KeyboardStatus {
     pub app_profile: String,
     pub connected: bool,
+    pub reconnecting: bool,
     pub name: String,
     pub transport: String,
     pub product_id: u16,
@@ -122,6 +125,9 @@ enum Activation { Configure, SwitchBank }
 
 struct Keyboard {
     link: Link,
+    path: std::ffi::CString,
+    bridge: lighting::Bridge,
+    replace_handle: bool,
     status: KeyboardStatus,
     gkeys: Option<u8>,
     mkeys: Option<u8>,
@@ -138,28 +144,62 @@ struct Keyboard {
     wireless: Option<u8>,
 }
 
+fn candidates(api: &HidApi) -> Vec<&hidapi::DeviceInfo> {
+    let mut devices: Vec<_> = api.device_list().filter(|d|
+        d.vendor_id() == 0x046D && d.usage_page() == 0xFF00 && d.usage() == 2).collect();
+    devices.sort_by_key(|d| match d.product_id() {
+        G915_USB => 0, G915_RECEIVER => 1, _ => 2,
+    });
+    devices
+}
+
+fn probe_indices(pid: u16) -> &'static [u8] {
+    match pid {
+        G915_USB => &[DIRECT],
+        G915_RECEIVER => &[1, DIRECT, 2, 3, 4, 5, 6],
+        _ => &[DIRECT, 1, 2, 3, 4, 5, 6],
+    }
+}
+
 fn find(api: &HidApi) -> Option<Keyboard> {
-    for info in api.device_list().filter(|d| d.vendor_id() == 0x046D && d.usage_page() == 0xFF00 && d.usage() == 2) {
+    for info in candidates(api) {
+        let known = matches!(info.product_id(), G915_USB | G915_RECEIVER);
         let Ok(mut dev) = info.open_device(api) else { continue };
-        for index in [DIRECT, 1, 2, 3, 4, 5, 6] {
-            let mut link = Link { dev, long_report: None, index, timeout: Duration::from_millis(120),
+        for &index in probe_indices(info.product_id()) {
+            let mut link = Link { dev, long_report: None, index, timeout: Duration::from_millis(if known {400} else {120}),
                 sw_id: 0x0C, events: Default::default() };
-            if link.call(0, 1, &[0, 0, 0x5A]).is_ok_and(|d| d[0] >= 2 && d[2] == 0x5A) {
+            let ping = link.call(0, 1, &[0, 0, 0x5A]);
+            if ping.as_ref().is_err_and(|e| io_failed(e)) {
+                // Do not reuse a handle with an outstanding overlapped write.
+                break;
+            }
+            if ping.is_ok_and(|d| d[0] >= 2 && d[2] == 0x5A) {
                 link.timeout = Duration::from_millis(400);
                 if let Some(name) = link.name().filter(|n| n.starts_with("G915 ") && !n.contains("TKL") && !n.starts_with("G915 X")) {
-                    let gkeys = link.feature(GKEYS);
-                    let mkeys = link.feature(MKEYS);
-                    let rgb = link.feature(f::RGB_EFFECTS);
-                    let brightness = link.feature(BRIGHTNESS);
-                    let battery = link.feature(BATTERY_VOLTAGE);
-                    let onboard = link.feature(f::ONBOARD_PROFILES);
-                    let per_key = link.feature(f::per_led::FEATURE);
-                    let leds = per_key.and_then(|i| lighting::discover_leds(&link, i).ok()).unwrap_or_default();
+                    // An interrupted feature query is not a negative capability
+                    // reply. Retry discovery with a fresh handle in that case.
+                    let capabilities = (|| -> Result<_, String> {
+                        let feature = |id: u16| link.call(0, 0, &id.to_be_bytes())
+                            .map(|data| f::root_get_feature(&data).map(|r| r.index));
+                        let per_key = feature(f::per_led::FEATURE)?;
+                        let leds = per_key.map(|i| lighting::discover_leds(&link, i))
+                            .transpose()?.unwrap_or_default();
+                        if per_key.is_some() && leds.is_empty() {
+                            return Err("Empty G915 LED map".into());
+                        }
+                        Ok((feature(GKEYS)?, feature(MKEYS)?, feature(f::RGB_EFFECTS)?,
+                            feature(BRIGHTNESS)?, feature(BATTERY_VOLTAGE)?,
+                            feature(f::ONBOARD_PROFILES)?, per_key, leds, feature(0x1D4B)?))
+                    })();
+                    let (gkeys,mkeys,rgb,brightness,battery,onboard,per_key,leds,wireless) = match capabilities {
+                        Ok(c) => c,
+                        Err(e) => { log::warn!("G915 discovery interrupted: {e}"); break; }
+                    };
                     let color_keys = lighting::available_keys(&leds);
-                    let wireless = link.feature(0x1D4B);
                     let transport = if matches!(info.bus_type(), hidapi::BusType::Bluetooth) { "Bluetooth" }
                         else if index == DIRECT { "USB" } else { "LIGHTSPEED" };
-                    return Some(Keyboard { link, status: KeyboardStatus { connected: true, name, transport: transport.into(),
+                    return Some(Keyboard { link, path: info.path().to_owned(), bridge: Default::default(), replace_handle: false,
+                        status: KeyboardStatus { connected: true, name, transport: transport.into(),
                         product_id: info.product_id(), gkeys_supported: gkeys.is_some(), lighting_supported: rgb.is_some(),
                         brightness_supported: brightness.is_some(), regular_supported: cfg!(windows), bank: "M1".into(),
                         per_key_supported: rgb.is_some() && per_key.is_some() && !leds.is_empty(), color_keys, ..Default::default() },
@@ -172,8 +212,38 @@ fn find(api: &HidApi) -> Option<Keyboard> {
     None
 }
 
+fn io_failed(error: &str) -> bool {
+    error.starts_with("Write failed") || error.starts_with("Read failed")
+}
+
+fn transient(error: &str) -> bool {
+    io_failed(error) || error == "No response" || error.contains("Busy")
+}
+
+fn lost_link(misses: &mut u8, healthy: bool) -> bool {
+    *misses = if healthy { 0 } else { misses.saturating_add(1) };
+    *misses >= 3
+}
+
 impl Keyboard {
+    // Replace the failing HID++ collection only. The keyboard, diverted
+    // G/M keys, mappings and original onboard mode stay in the same session.
+    fn reopen(&mut self, api: &HidApi) -> Result<(), String> {
+        self.bridge.invalidate();
+        let dev = api.open_path(&self.path).map_err(|e| e.to_string())?;
+        self.link.dev = dev;
+        self.replace_handle = false;
+        // A release can fall between handles. End any existing G-key
+        // holds after queued reports, preserving the active bank and maps.
+        if self.diverted && let Some(i) = self.gkeys {
+            self.link.events.borrow_mut().push_back((i, 0, [0; 16]));
+        }
+        self.m_held = 0;
+        Ok(())
+    }
+
     fn release(&mut self) {
+        self.bridge.invalidate();
         self.m_held = 0;
         self.status.held = 0;
         if self.diverted {
@@ -214,11 +284,13 @@ impl Keyboard {
             // Keep the keyboard reporting G/M transitions throughout the switch.
             // Link queues input in order during HID++ calls, including a lighting frame.
             let previous = self.status.settings.for_bank(&self.status.bank);
+            self.set_bank_indicator(&settings.active_bank)?;
             if previous.color != settings.color || previous.brightness != settings.brightness
                 || previous.per_key_enabled != settings.per_key_enabled || previous.key_colors != settings.key_colors {
-                self.restore_lighting(settings)?;
+                let result = self.restore_lighting(settings);
+                self.lighting_result(result)?;
             }
-            return self.set_bank_indicator(&settings.active_bank);
+            return Ok(());
         }
         let frame = settings.color.as_ref().map(|color| lighting::frame(&self.leds, color,
             if settings.per_key_enabled { Some(&settings.key_colors) } else { None })).transpose()?;
@@ -239,9 +311,22 @@ impl Keyboard {
             self.link.call(i, 2, &[1])?;
             self.set_bank_indicator(&settings.active_bank)?;
         }
-        self.apply_lighting(settings, frame.as_deref())
+        let result = self.apply_lighting(settings, frame.as_deref());
+        self.lighting_result(result)
+    }
+    fn lighting_result(&mut self, result: Result<(), String>) -> Result<(), String> {
+        if let Err(error) = &result && transient(error) {
+            // A transient LED failure must not undo working G/M assignments.
+            log::warn!("G915 saved lighting delayed: {error}");
+            self.replace_handle |= io_failed(error);
+            self.bridge.retry_saved(Instant::now());
+            crate::lighting::hub().report(crate::lighting::Device::G915, &result);
+            return Ok(());
+        }
+        result
     }
     fn apply_lighting(&mut self, settings: &KeyboardSettings, frame: Option<&[(u8, [u8; 3])]>) -> Result<(), String> {
+        self.bridge.invalidate();
         if let (Some(i), Some(color)) = (self.rgb, &settings.color) {
             let color = crate::mouse::settings::parse_color(color)?;
             // Discover zone/effect indices, rather than assuming mouse layouts.
@@ -284,14 +369,21 @@ impl Keyboard {
     fn bridge_frame(&mut self, frame: &crate::lighting::Frame) -> Result<(), String> {
         let rgb = self.rgb.ok_or("G915 RGB control unavailable")?;
         let per_key = self.per_key.ok_or("G915 per-key RGB unavailable")?;
-        if !self.claimed {
+        let full = !self.claimed || self.bridge.full_due(Instant::now());
+        if !self.claimed || self.bridge.failures > 0 {
             // Enter the same static/software mode as normal per-key lighting.
             self.apply_lighting(&KeyboardSettings { color: Some("#000000".into()), ..Default::default() }, None)?;
+        } else if full {
+            // The G915 may silently return to onboard lighting during idle.
+            self.link.call(rgb, 5, &[1, 3, 5])?;
         }
-        // A profile apply may have released control since the previous bridge frame.
-        if !self.claimed { self.link.call(rgb, 5, &f::rgb::SW_CONTROL_TAKE)?; self.claimed = true; }
         let colors: Vec<_> = self.leds.iter().map(|id| (*id, frame.colors.get(id).copied().unwrap_or([0; 3]))).collect();
-        lighting::write_frame(&self.link, per_key, &colors)
+        let changes = self.bridge.changes(&colors, full);
+        if !changes.is_empty() {
+            lighting::write_frame(&self.link, per_key, &changes)?;
+            self.bridge.committed(colors, full, Instant::now());
+        }
+        Ok(())
     }
     fn restore_lighting(&mut self, settings: &KeyboardSettings) -> Result<(), String> {
         if settings.color.is_none() && self.claimed {
@@ -301,6 +393,33 @@ impl Keyboard {
         let frame = settings.color.as_ref().map(|c| lighting::frame(&self.leds, c,
             if settings.per_key_enabled { Some(&settings.key_colors) } else { None })).transpose()?;
         self.apply_lighting(settings, frame.as_deref())
+    }
+
+    fn drive_bridge(&mut self, settings: &KeyboardSettings) {
+        let hub = crate::lighting::hub();
+        let device = crate::lighting::Device::G915;
+        let next = hub.frame(device);
+        let switching = self.bridge.streaming() != next.is_some();
+        if !self.bridge.begin(next.is_some(), Instant::now()) { return; }
+        let result = match next {
+            Some(frame) => self.bridge_frame(&frame),
+            None => self.restore_lighting(&settings.for_bank(&settings.active_bank)),
+        };
+        let previous = self.bridge.failures;
+        self.bridge.finish(result.is_ok(), Instant::now());
+        hub.report(device, &result);
+        match result {
+            Err(error) => {
+                if previous == 0 || self.bridge.failures.is_multiple_of(8) {
+                    log::warn!("G915 lighting interrupted, retrying: {error}");
+                }
+                self.replace_handle |= io_failed(&error) || self.bridge.failures == 3;
+            }
+            Ok(()) if previous > 0 => log::info!("G915 lighting recovered after {previous} failures"),
+            Ok(()) if switching => log::info!("G915 lighting source: {}",
+                if self.bridge.streaming() { "SignalRGB" } else { "saved colors" }),
+            _ => {}
+        }
     }
 
 }
@@ -322,9 +441,10 @@ pub fn spawn(commands: Receiver<KeyboardCommand>, publish: impl Fn(KeyboardStatu
         let mut bank_generation=shared.target().generation;
         let mut last_banks = std::collections::BTreeMap::<String,String>::new();
         let mut remapper = crate::remap::Service::new(injector.clone());
-        let mut api = match HidApi::new() { Ok(a) => a, Err(e) => {
+        let mut api = match crate::platform::HidInventory::new() { Ok(a) => a, Err(e) => {
             publish(KeyboardStatus { error: true, message: Some(e.to_string()), ..Default::default() }); return;
         }};
+        let mut waiting = false;
         while !shutdown.load(Ordering::Relaxed) {
             let mut target=shared.target();
             if target.generation!=bank_generation {
@@ -333,12 +453,15 @@ pub fn spawn(commands: Receiver<KeyboardCommand>, publish: impl Fn(KeyboardStatu
             }
             let mut settings=shared.devices(&target.id).keyboard;
             if let Some(bank)=last_banks.get(&target.id){settings.active_bank=bank.clone();}
-            let _ = api.refresh_devices();
+            if let Err(e) = api.refresh_devices() { log::warn!("G915 device list: {e}"); }
             if let Some(mut keyboard) = find(&api) {
+                log::info!("G915 connected via {}, {} LEDs", keyboard.status.transport, keyboard.leds.len());
+                waiting = false;
                 let (tx, rx) = mpsc::channel();
                 let mut engine = Engine::new(injector.clone(), tx, profiles::from_dto(settings.profile.clone()).unwrap().profile);
                 engine.handle(DeviceEvent::Connected);
                 if let Err(error) = activate(&mut keyboard, &mut engine, &mut remapper, &settings, Activation::Configure) {
+                    log::warn!("G915 initial configuration: {error}");
                     keyboard.release();
                     let _ = remapper.configure(Default::default());
                     keyboard.status.error = true;
@@ -349,12 +472,12 @@ pub fn spawn(commands: Receiver<KeyboardCommand>, publish: impl Fn(KeyboardStatu
                 keyboard.status.regular_active = remapper.is_active();
                 publish(keyboard.status.clone());
                 let mut ghub = crate::mouse::worker::GhubWatch::new().running();
-                let mut bridge = false;
                 let mut bridge_at = Instant::now();
-                let mut bridge_error_at = Instant::now() - Duration::from_secs(5);
+                let mut misses = 0;
                 let mut health = Instant::now();
                 let mut reconfigured = Instant::now() - Duration::from_secs(2);
                 while !shutdown.load(Ordering::Relaxed) {
+                    if keyboard.replace_handle && keyboard.reopen(&api).is_err() { break; }
                     let active=shared.target();
                     if active.id!=target.id || active.generation!=target.generation {
                         if active.generation!=bank_generation {
@@ -462,8 +585,7 @@ pub fn spawn(commands: Receiver<KeyboardCommand>, publish: impl Fn(KeyboardStatu
                                         // A lost transport or a repeatedly busy keyboard may still
                                         // answer health pings. Reacquire it instead of leaving M keys
                                         // disabled until the user manually saves the configuration.
-                                        let reconnect = error == "No response" || error.contains("Busy")
-                                            || error.starts_with("Write failed") || error.starts_with("Read failed");
+                                        let reconnect = transient(&error);
                                         keyboard.release();
                                         let _ = remapper.configure(Default::default());
                                         keyboard.status.error = true;
@@ -481,23 +603,14 @@ pub fn spawn(commands: Receiver<KeyboardCommand>, publish: impl Fn(KeyboardStatu
                             publish(keyboard.status.clone());
                         }
                     }
-                    if bridge_at.elapsed() >= Duration::from_millis(100) {
+                    if !ghub && !keyboard.replace_handle && bridge_at.elapsed() >= Duration::from_millis(50) {
                         bridge_at = Instant::now();
-                        let next = crate::lighting::hub().frame(crate::lighting::Device::G915);
-                        if !ghub {
-                            let result = if let Some(frame) = next { bridge = true; keyboard.bridge_frame(&frame) }
-                                else if bridge { let restored = keyboard.restore_lighting(&settings.for_bank(&settings.active_bank)); if restored.is_ok() { bridge = false; } restored }
-                                else { Ok(()) };
-                            crate::lighting::hub().report(crate::lighting::Device::G915, &result);
-                            if let Err(error) = result && bridge_error_at.elapsed() >= Duration::from_secs(5) {
-                                log::warn!("G915 lighting bridge: {error}"); bridge_error_at = Instant::now();
-                            }
-                        }
+                        keyboard.drive_bridge(&settings);
                     }
                     engine.tick();
                     // Device output is G13-specific; never send it to this keyboard.
                     while rx.try_recv().is_ok() {}
-                    if health.elapsed() >= Duration::from_secs(2) {
+                    if !keyboard.replace_handle && health.elapsed() >= Duration::from_secs(2) {
                         ghub = crate::mouse::worker::GhubWatch::new().running();
                         if (keyboard.diverted || keyboard.claimed || remapper.is_active()) && ghub {
                             engine.handle(DeviceEvent::Disconnected);
@@ -507,10 +620,30 @@ pub fn spawn(commands: Receiver<KeyboardCommand>, publish: impl Fn(KeyboardStatu
                             keyboard.status.error = true;
                             keyboard.status.message = Some("G HUB started. Close it, then apply your G915 settings again.".into());
                         }
-                        if keyboard.link.call(0, 1, &[0, 0, 0x5A]).is_err() { break; }
+                        let ping = keyboard.link.call(0, 1, &[0, 0, 0x5A]);
+                        let healthy = ping.as_ref().is_ok_and(|r| r[0] >= 2 && r[2] == 0x5a);
+                        if lost_link(&mut misses, healthy) {
+                            log::warn!("G915 missed three health checks, rediscovering");
+                            break;
+                        }
+                        if !healthy {
+                            log::warn!("G915 health check {misses}/3 failed: {:?}", ping.err());
+                            health = Instant::now();
+                            // No more reports can arrive for a removed device.
+                            // Do not hold synthetic outputs through discovery.
+                            if keyboard.reopen(&api).is_err() { break; }
+                            continue;
+                        }
+                        if keyboard.status.error && keyboard.status.message.as_deref().is_some_and(transient) {
+                            log::info!("G915 responded after a configuration failure, retrying setup");
+                            break;
+                        }
                         if let Some(i) = keyboard.battery {
-                            keyboard.status.voltage_mv = keyboard.link.call(i, 0, &[]).ok()
-                                .map(|d| u16::from_be_bytes([d[0], d[1]]));
+                            match keyboard.link.call(i, 0, &[]) {
+                                Ok(d) => keyboard.status.voltage_mv = Some(u16::from_be_bytes([d[0], d[1]])),
+                                Err(e) if io_failed(&e) => { let _ = keyboard.reopen(&api); }
+                                Err(_) => {}
+                            }
                         }
                         keyboard.status.regular_active = remapper.is_active();
                         publish(keyboard.status.clone());
@@ -520,8 +653,21 @@ pub fn spawn(commands: Receiver<KeyboardCommand>, publish: impl Fn(KeyboardStatu
                 engine.shutdown();
                 let _ = remapper.configure(Default::default());
                 keyboard.release();
+                crate::lighting::hub().report(crate::lighting::Device::G915, &Ok(()));
+                if shutdown.load(Ordering::Relaxed) { return; }
+                let _ = api.refresh_devices();
             }
-            publish(KeyboardStatus { app_profile:target.id.clone(), settings: settings.clone(), ..Default::default() });
+            // A receiver alone is not a keyboard. Only the dedicated wired
+            // product is positive evidence while HID++ is temporarily silent.
+            let wired = api.device_list().any(|d| d.vendor_id() == 0x046D && d.product_id() == G915_USB);
+            if wired && !waiting { log::warn!("G915 present on USB, waiting for HID++"); }
+            waiting = wired;
+            publish(KeyboardStatus {
+                app_profile:target.id.clone(), settings: settings.clone(), connected: wired,
+                reconnecting: wired, error: wired,
+                message: wired.then(|| "G915 detected on USB. Retrying the control connection.".into()),
+                ..Default::default()
+            });
             // Discard stale changes queued before disconnect; they must be explicitly retried.
             while commands.try_recv().is_ok() {}
             for _ in 0..30 {
@@ -564,6 +710,19 @@ fn apply_regular(remapper: &mut crate::remap::Service, settings: &KeyboardSettin
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn one_bad_write_or_ping_does_not_drop_a_keyboard_session() {
+        assert!(io_failed("Write failed: hidapi error: hid_write/WaitForSingleObject"));
+        assert!(transient("HID++ error: Busy"));
+        assert!(!transient("Unknown G915 profile"));
+        assert_eq!(probe_indices(G915_USB), [DIRECT]);
+        assert_eq!(probe_indices(G915_RECEIVER)[0], 1);
+        let mut misses = 0;
+        for ok in [false, true, false, false, true, false, false] {
+            assert!(!lost_link(&mut misses, ok));
+        }
+        assert!(lost_link(&mut misses, false));
+    }
     #[test]
     fn simultaneous_gkey_changes_release_first_and_ignore_other_bits() {
         assert_eq!(gkey_edges(0b00010, 0b11100001), vec![(G13Key::G2, false), (G13Key::G1, true)]);

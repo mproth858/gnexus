@@ -1,7 +1,77 @@
 //! G915 per-key RGB: protocol IDs, full-frame planning, and transport writes.
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
 use logi_hidpp::features::per_led;
 use crate::{keycode::{HidUsage, KeyCode}, mouse::{Link, settings::parse_color}};
+
+type Pixel = (u8, [u8; 3]);
+
+/// Only a successful frame-end confirms the LED buffer. An interrupted
+/// transfer can leave both the software-control claim and staging RAM stale.
+#[derive(Default)]
+pub(super) struct Bridge {
+    confirmed: Vec<Pixel>,
+    last_full: Option<Instant>,
+    next: Option<Instant>,
+    signal: bool,
+    restore: bool,
+    pub failures: u8,
+}
+
+impl Bridge {
+    pub fn invalidate(&mut self) {
+        self.confirmed.clear();
+        self.last_full = None;
+    }
+
+    pub fn retry_saved(&mut self, now: Instant) {
+        self.restore = true;
+        self.finish(false, now);
+    }
+
+    pub fn streaming(&self) -> bool { self.signal }
+
+    pub fn begin(&mut self, signal: bool, now: Instant) -> bool {
+        if self.signal != signal {
+            self.signal = signal;
+            self.next = None; // a return to saved colors outranks an old frame retry
+            self.invalidate();
+        }
+        if self.next.is_some_and(|at| now < at) || (!signal && !self.restore) {
+            return false;
+        }
+        self.restore = true;
+        true
+    }
+
+    pub fn full_due(&self, now: Instant) -> bool {
+        self.last_full.is_none_or(|last| now.duration_since(last) >= Duration::from_secs(10))
+    }
+
+    pub fn changes(&self, desired: &[Pixel], full: bool) -> Vec<Pixel> {
+        desired.iter().enumerate().filter_map(|(n, &pixel)| {
+            (full || self.confirmed.get(n) != Some(&pixel)).then_some(pixel)
+        }).collect()
+    }
+
+    pub fn committed(&mut self, desired: Vec<Pixel>, full: bool, now: Instant) {
+        if full { self.last_full = Some(now); }
+        self.confirmed = desired;
+    }
+
+    pub fn finish(&mut self, success: bool, now: Instant) {
+        if success {
+            self.failures = 0;
+            self.restore = self.signal;
+            self.next = Some(now + Duration::from_millis(100));
+        } else {
+            self.invalidate();
+            self.failures = self.failures.saturating_add(1);
+            let delay = (150 << (self.failures - 1).min(4)).min(2000);
+            self.next = Some(now + Duration::from_millis(delay));
+        }
+    }
+}
 
 pub fn led_for_key(name: &str) -> Option<u8> {
     match name.to_ascii_lowercase().as_str() {
@@ -90,6 +160,56 @@ pub fn write_frame(link: &Link, feature: u8, frame: &[(u8, [u8; 3])]) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partial_signal_frame_is_replaced_by_the_latest_complete_frame() {
+        let mut bridge = Bridge::default();
+        let t = Instant::now();
+        let colors = vec![(1, [1; 3]), (2, [2; 3]), (3, [3; 3])];
+        assert!(bridge.begin(true, t));
+        assert!(bridge.full_due(t));
+        bridge.committed(colors.clone(), true, t);
+        bridge.finish(true, t);
+        assert!(bridge.changes(&colors, false).is_empty());
+        assert!(!bridge.begin(true, t + Duration::from_millis(99)));
+        let t = t + Duration::from_millis(100);
+        assert!(bridge.begin(true, t));
+        let mut next = colors.clone();
+        next[2].1 = [5; 3];
+        assert_eq!(bridge.changes(&next, bridge.full_due(t)), [next[2]]);
+        bridge.finish(false, t);
+        assert!(!bridge.begin(true, t + Duration::from_millis(149)));
+        let t = t + Duration::from_millis(150);
+        assert!(bridge.begin(true, t));
+        next[0].1 = [8; 3];
+        assert_eq!(bridge.changes(&next, bridge.full_due(t)), next);
+        bridge.committed(next, true, t);
+        bridge.finish(true, t);
+        assert_eq!(bridge.failures, 0);
+        assert!(!bridge.full_due(t));
+        assert!(bridge.full_due(t + Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn leaving_idle_preempts_failed_frames_and_retries_saved_colors_until_confirmed() {
+        let mut bridge = Bridge::default();
+        let t = Instant::now();
+        assert!(!bridge.begin(false, t));
+        assert!(bridge.begin(true, t));
+        bridge.finish(false, t);
+        assert!(!bridge.begin(true, t));
+        assert!(bridge.begin(false, t));
+        bridge.finish(false, t);
+        assert!(!bridge.begin(false, t));
+        let later = t + Duration::from_secs(2);
+        assert!(bridge.begin(false, later));
+        bridge.finish(true, later);
+        assert!(!bridge.begin(false, later + Duration::from_secs(5)));
+        bridge.retry_saved(later);
+        assert!(bridge.begin(false, later + Duration::from_secs(1)));
+        bridge.finish(true, later + Duration::from_secs(1));
+        assert!(bridge.begin(true, later + Duration::from_secs(1)));
+    }
 
     #[test]
     fn key_ids_do_not_confuse_hid_usages_modifiers_or_media_controls() {
